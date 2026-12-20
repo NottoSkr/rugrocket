@@ -1,0 +1,471 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useConnection, useWallet } from "@solana/wallet-adapter-react";
+import { LAMPORTS_PER_SOL } from "@solana/web3.js";
+import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
+import { GameCanvas, livePersonal } from "./GameCanvas";
+import { formatMult, heatPercent } from "@/lib/game/crash";
+import type { GameSnapshot, PlayerWallet, VrfProof } from "@/lib/game/types";
+
+const PROGRAM_ID =
+  process.env.NEXT_PUBLIC_RUG_ROCKET_PROGRAM_ID ||
+  "7eBPkKSGuG5zrUA4PpHkHbpopKGzD7Lhbg4yq6yjA9te";
+
+export function RugRocketApp() {
+  const { publicKey, connected } = useWallet();
+  const { connection } = useConnection();
+  const [devnetSol, setDevnetSol] = useState<number | null>(null);
+  const [snapshot, setSnapshot] = useState<GameSnapshot | null>(null);
+  const [wallet, setWallet] = useState<PlayerWallet | null>(null);
+  const [playerId, setPlayerId] = useState<string | null>(null);
+  const [bet, setBet] = useState("0.25");
+  const [error, setError] = useState<string | null>(null);
+  const [proofOpen, setProofOpen] = useState(false);
+  const [lastProof, setLastProof] = useState<VrfProof | null>(null);
+  const openedProofRound = useRef<number | null>(null);
+  const [er, setEr] = useState<{ ms: number | null; ok: boolean }>({ ms: null, ok: false });
+  const [now, setNow] = useState(Date.now());
+
+  const join = useCallback(
+    async (mode: "demo" | "wallet", handle: string, id: string) => {
+      const res = await fetch("/api/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "join", playerId: id, handle, mode }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Join failed");
+      setWallet(json.wallet);
+      setSnapshot(json.snapshot);
+      setPlayerId(id);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 50);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    let closed = false;
+    const source = new EventSource("/api/stream");
+    source.onmessage = (event) => {
+      if (closed) return;
+      setSnapshot(JSON.parse(event.data) as GameSnapshot);
+    };
+    source.onerror = () => {
+      fetch("/api/state")
+        .then((r) => r.json())
+        .then((snap) => {
+          if (!closed) setSnapshot(snap);
+        })
+        .catch(() => undefined);
+    };
+    return () => {
+      closed = true;
+      source.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    const load = () => {
+      fetch("/api/er-status")
+        .then((r) => r.json())
+        .then((json) => {
+          setEr({ ms: json.er?.ms ?? null, ok: Boolean(json.er?.ok) });
+        })
+        .catch(() => setEr({ ms: null, ok: false }));
+    };
+    load();
+    const id = window.setInterval(load, 12_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (snapshot?.proof) setLastProof(snapshot.proof);
+  }, [snapshot?.proof?.roundId, snapshot?.proof?.hash]);
+
+  useEffect(() => {
+    if (snapshot?.phase !== "crashed" || !snapshot.proof) return;
+    if (openedProofRound.current === snapshot.roundId) return;
+    const roundId = snapshot.roundId;
+    const id = window.setTimeout(() => {
+      openedProofRound.current = roundId;
+      setProofOpen(true);
+    }, 1200);
+    return () => window.clearTimeout(id);
+  }, [snapshot?.phase, snapshot?.roundId, snapshot?.proof?.roundId]);
+
+  useEffect(() => {
+    if (!publicKey) {
+      setDevnetSol(null);
+      return;
+    }
+    let closed = false;
+    connection
+      .getBalance(publicKey)
+      .then((lamports) => {
+        if (!closed) setDevnetSol(lamports / LAMPORTS_PER_SOL);
+      })
+      .catch(() => {
+        if (!closed) setDevnetSol(null);
+      });
+    return () => {
+      closed = true;
+    };
+  }, [connection, publicKey]);
+
+  useEffect(() => {
+    if (!playerId) return;
+    fetch("/api/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "wallet", playerId }),
+    })
+      .then((r) => r.json())
+      .then((json) => {
+        if (json.wallet) setWallet(json.wallet);
+      })
+      .catch(() => undefined);
+  }, [playerId, snapshot?.roundId, snapshot?.phase]);
+
+  const me = useMemo(
+    () => snapshot?.players.find((p) => p.id === playerId) ?? null,
+    [snapshot, playerId],
+  );
+
+  const ridingBoost = Boolean(me?.boost && me.status === "riding");
+  const personal =
+    me?.status === "cashed" && me.cashoutAt
+      ? me.cashoutAt
+      : snapshot
+        ? livePersonal(snapshot, playerId)
+        : 1;
+  const heat = heatPercent(personal, ridingBoost);
+  const countdown = snapshot ? Math.max(0, snapshot.phaseEndsAt - now) : 0;
+
+  async function act(type: string, extra: Record<string, unknown> = {}) {
+    if (!playerId) return;
+    setError(null);
+    const res = await fetch("/api/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type, playerId, ...extra }),
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      setError(json.error || "Action failed");
+      return;
+    }
+    if (json.wallet) setWallet(json.wallet);
+    if (json.snapshot) setSnapshot(json.snapshot);
+  }
+
+  async function startDemo() {
+    const id = localStorage.getItem("rug-rocket-id") || crypto.randomUUID();
+    localStorage.setItem("rug-rocket-id", id);
+    await join("demo", "you", id);
+  }
+
+  async function startWallet() {
+    if (!publicKey) return;
+    const id = `wallet-${publicKey.toBase58()}`;
+    await join("wallet", publicKey.toBase58().slice(0, 4) + "…" + publicKey.toBase58().slice(-4), id);
+  }
+
+  const riders = snapshot?.players.filter((p) => p.status !== "idle") ?? [];
+
+  return (
+    <div className="min-h-screen bg-[#090B10] text-[#E8EEF7]">
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 py-3">
+        <div>
+          <div className="font-mono text-xs tracking-[0.28em] text-[#14F195]">SOLANA TRENCHES</div>
+          <h1 className="font-mono text-2xl font-bold tracking-tight">RUG ROCKET</h1>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusBadge er={er} />
+          <button
+            className="rounded border border-white/15 px-3 py-1.5 font-mono text-xs hover:border-[#14F195]"
+            onClick={() => setProofOpen(true)}
+          >
+            VRF PROOF
+          </button>
+          <WalletMultiButton />
+        </div>
+      </header>
+
+      <main className="mx-auto grid max-w-7xl gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_320px]">
+        <section className="overflow-hidden rounded-xl border border-white/10 bg-[#0C1018]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-2 font-mono text-xs text-white/60">
+            <span>ROUND #{snapshot?.roundId ?? "—"}</span>
+            <span>
+              {!snapshot
+                ? "SYNCING LOBBY"
+                : snapshot.phase === "betting"
+                  ? `BETTING ${(countdown / 1000).toFixed(1)}s`
+                  : snapshot.phase === "flying"
+                    ? "LIVE CANDLE"
+                    : "DEV DUMPED"}
+            </span>
+            <span>POT {(snapshot?.pot ?? 0).toFixed(2)} SOL</span>
+          </div>
+          <div className="relative h-[300px] w-full sm:h-[420px] md:h-[520px]">
+            <GameCanvas snapshot={snapshot} selfId={playerId} />
+            {!playerId && (
+              <div className="absolute inset-0 flex items-center justify-center bg-[#090B10]/70 p-6">
+                <div className="w-full max-w-md rounded-xl border border-[#14F195]/40 bg-[#0C1018] p-6 text-center shadow-[0_0_40px_rgba(20,241,149,0.12)]">
+                  <div className="font-mono text-sm text-[#14F195]">INSTANT PLAY</div>
+                  <p className="mt-2 text-sm text-white/70">
+                    Judges can ride a round in seconds. Demo mode starts with 10.00 test SOL. No wallet required.
+                  </p>
+                  <button
+                    onClick={() => startDemo().catch((e) => setError(String(e)))}
+                    className="mt-5 w-full rounded bg-[#14F195] px-4 py-3 font-mono text-sm font-bold text-[#04140C]"
+                  >
+                    1-CLICK INSTANT PLAY
+                  </button>
+                  <button
+                    onClick={() => startWallet().catch((e) => setError(String(e)))}
+                    disabled={!connected}
+                    className="mt-2 w-full rounded border border-white/20 px-4 py-3 font-mono text-sm disabled:opacity-40"
+                  >
+                    {connected ? "ENTER WITH CONNECTED WALLET" : "CONNECT PHANTOM / SOLFLARE FOR DEVNET"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+          <HistoryStrip snapshot={snapshot} />
+        </section>
+
+        <aside className="flex flex-col gap-3">
+          <div className="rounded-xl border border-white/10 bg-[#0C1018] p-4">
+            <div className="flex items-center justify-between font-mono text-xs text-white/50">
+              <span>{wallet ? wallet.handle : "SPECTATOR"}</span>
+              <span>{wallet ? `${wallet.balance.toFixed(2)} SOL` : "—"}</span>
+            </div>
+            <div className="mt-3 font-mono text-4xl text-[#14F195]">{formatMult(personal)}</div>
+            <div className="mt-1 font-mono text-xs text-white/50">
+              CHART {formatMult(snapshot?.multiplier ?? 1)}
+              {ridingBoost ? " · 2x BOOST ARMED" : ""}
+            </div>
+
+            <div className="mt-4">
+              <div className="mb-1 flex justify-between font-mono text-[10px] tracking-widest text-white/50">
+                <span>HEAT</span>
+                <span>{ridingBoost ? "PERSONAL RUG WINDOW HALVED" : "NOMINAL"}</span>
+              </div>
+              <div className="h-2 overflow-hidden rounded bg-white/10">
+                <div
+                  className={`h-full ${heat > 70 ? "bg-[#FF3B5C]" : "bg-[#FFB020]"}`}
+                  style={{ width: `${heat}%` }}
+                />
+              </div>
+            </div>
+
+            <label className="mt-4 block font-mono text-xs text-white/50">BET SIZE</label>
+            <input
+              value={bet}
+              onChange={(e) => setBet(e.target.value)}
+              className="mt-1 w-full rounded border border-white/15 bg-black/30 px-3 py-2 font-mono"
+            />
+            <div className="mt-2 grid grid-cols-3 gap-2">
+              {["0.10", "0.25", "1.00"].map((v) => (
+                <button
+                  key={v}
+                  onClick={() => setBet(v)}
+                  className="rounded border border-white/10 py-1 font-mono text-xs hover:border-[#14F195]"
+                >
+                  {v}
+                </button>
+              ))}
+            </div>
+
+            <button
+              disabled={!playerId || snapshot?.phase !== "betting" || me?.status === "betting"}
+              onClick={() => act("bet", { amount: Number(bet) })}
+              className="mt-3 w-full rounded bg-[#14F195] py-3 font-mono text-sm font-bold text-[#04140C] disabled:opacity-30"
+            >
+              PLACE BET
+            </button>
+            <button
+              disabled={!playerId || me?.status !== "riding"}
+              onClick={() => act("boost")}
+              className={`mt-2 w-full rounded py-3 font-mono text-sm font-bold ${
+                me?.boost ? "bg-[#FFB020] text-black" : "border border-[#FFB020] text-[#FFB020]"
+              } disabled:opacity-30`}
+            >
+              {ridingBoost ? "2x BOOST ON" : "2x BOOST"}
+            </button>
+            <button
+              disabled={!playerId || me?.status !== "riding"}
+              onClick={() => act("cashout")}
+              className="mt-2 w-full rounded bg-[#FF3B5C] py-3 font-mono text-sm font-bold text-white disabled:opacity-30"
+            >
+              CASH OUT
+            </button>
+            {error && <p className="mt-2 font-mono text-xs text-[#FF3B5C]">{error}</p>}
+            {me?.label && (
+              <p className="mt-2 font-mono text-xs text-[#14F195]">
+                {me.cashoutAt ? `${me.cashoutAt.toFixed(2)}x — ${me.label}` : me.label}
+              </p>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-white/10 bg-[#0C1018] p-4">
+            <div className="flex items-center justify-between">
+              <h2 className="font-mono text-xs tracking-[0.2em] text-white/50">LIVE LOBBY</h2>
+              <button
+                className="font-mono text-[10px] text-[#14F195]"
+                onClick={() =>
+                  fetch("/api/action", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ type: "bots", bots: !snapshot?.botsEnabled }),
+                  })
+                }
+              >
+                BOTS {snapshot?.botsEnabled ? "ON" : "OFF"}
+              </button>
+            </div>
+            <ul className="mt-3 max-h-72 space-y-2 overflow-auto">
+              {riders.length === 0 && (
+                <li className="font-mono text-xs text-white/40">Waiting for the next candle…</li>
+              )}
+              {riders.map((player) => (
+                <li key={player.id} className="flex items-center justify-between font-mono text-xs">
+                  <span className="flex items-center gap-2">
+                    <span
+                      className="inline-block h-2.5 w-2.5 rounded-full"
+                      style={{ background: `hsl(${player.hue} 75% 58%)` }}
+                    />
+                    {player.handle}
+                    {player.boost ? " ⚡" : ""}
+                  </span>
+                  <span
+                    className={
+                      player.status === "cashed"
+                        ? "text-[#14F195]"
+                        : player.status === "rugged" || player.status === "blown"
+                          ? "text-[#FF3B5C]"
+                          : "text-white/70"
+                    }
+                  >
+                    {player.status === "cashed"
+                      ? `${player.cashoutAt?.toFixed(2)}x`
+                      : player.status === "riding" || player.status === "betting"
+                        ? `${player.bet.toFixed(2)}`
+                        : player.label}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div className="rounded-xl border border-white/10 bg-[#0C1018] p-4 font-mono text-[11px] leading-5 text-white/55">
+            <div>PROGRAM {PROGRAM_ID.slice(0, 8)}…</div>
+            <div>ER https://devnet.magicblock.app</div>
+            <div>ROUTER https://devnet-router.magicblock.app</div>
+            <div>DEVNET https://api.devnet.solana.com</div>
+            {connected && publicKey && (
+              <div>
+                WALLET {publicKey.toBase58().slice(0, 4)}…{publicKey.toBase58().slice(-4)}
+                {devnetSol != null ? ` · ${devnetSol.toFixed(3)} SOL` : ""}
+              </div>
+            )}
+            <p className="mt-2">
+              Wallet mode joins the same live lobby. On-chain settlement uses the Rug Rocket Anchor
+              program: VRF locks the crash point, then join / boost / cash-out run on the Ephemeral
+              Rollup.
+            </p>
+          </div>
+        </aside>
+      </main>
+
+      {proofOpen && (snapshot?.proof || lastProof) && (
+        <ProofModal
+          proof={snapshot?.proof ?? lastProof!}
+          history={snapshot?.history ?? []}
+          onClose={() => setProofOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+function StatusBadge({ er }: { er: { ms: number | null; ok: boolean } }) {
+  return (
+    <div className="rounded border border-[#14F195]/40 px-2 py-1 font-mono text-[10px] text-[#14F195]">
+      ER {er.ok ? "LIVE" : "PING"} · RPC {er.ms != null ? `${er.ms}ms` : "—"} · EXEC
+      TARGET {"<"}50ms · ZERO-FEE · MAGICBLOCK
+    </div>
+  );
+}
+
+function HistoryStrip({ snapshot }: { snapshot: GameSnapshot | null }) {
+  return (
+    <div className="flex gap-2 overflow-x-auto border-t border-white/10 px-3 py-2">
+      {(snapshot?.history ?? []).map((item) => (
+        <div
+          key={item.roundId}
+          className={`shrink-0 rounded px-2 py-1 font-mono text-xs ${
+            item.crashPoint < 2 ? "bg-[#FF3B5C]/20 text-[#FF3B5C]" : "bg-[#14F195]/15 text-[#14F195]"
+          }`}
+        >
+          {item.crashPoint.toFixed(2)}x
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ProofModal({
+  proof,
+  history,
+  onClose,
+}: {
+  proof: VrfProof;
+  history: GameSnapshot["history"];
+  onClose: () => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 md:items-center">
+      <div className="w-full max-w-xl rounded-xl border border-[#14F195]/30 bg-[#0C1018] p-5">
+        <div className="flex items-center justify-between">
+          <h2 className="font-mono text-sm tracking-[0.2em] text-[#14F195]">PROVABLY FAIR VRF</h2>
+          <button onClick={onClose} className="font-mono text-xs text-white/60">
+            CLOSE
+          </button>
+        </div>
+        <dl className="mt-4 space-y-2 font-mono text-xs">
+          <Row label="ROUND" value={String(proof.roundId)} />
+          <Row label="SOURCE" value={proof.source} />
+          <Row label="QUEUE" value={proof.queue} />
+          <Row label="CALLER SEED" value={proof.callerSeed} />
+          <Row label="VRF BYTES" value={proof.randomness} />
+          <Row label="SHA-256" value={proof.hash} />
+          <Row label="CRASH" value={`${proof.crashPoint.toFixed(2)}x`} />
+          <Row label="DERIVATION" value={proof.derivation} />
+        </dl>
+        <div className="mt-4 flex flex-wrap gap-2">
+          {history.map((item) => (
+            <span key={item.roundId} className="rounded bg-white/5 px-2 py-1 font-mono text-[10px]">
+              #{item.roundId} {item.crashPoint.toFixed(2)}x
+            </span>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Row({ label, value }: { label: string; value: string }) {
+  return (
+    <div>
+      <dt className="text-white/40">{label}</dt>
+      <dd className="break-all text-white/85">{value}</dd>
+    </div>
+  );
+}

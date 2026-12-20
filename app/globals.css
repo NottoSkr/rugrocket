@@ -1,0 +1,28 @@
+@import "tailwindcss";
+
+:root {
+  --background: #090b10;
+  --foreground: #e8eef7;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+html,
+body {
+  background: #090b10;
+  color: #e8eef7;
+}
+
+.wallet-adapter-button {
+  background: #121826 !important;
+  border: 1px solid rgba(255, 255, 255, 0.15) !important;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-size: 12px !important;
+  height: 34px !important;
+  line-height: 34px !important;
+}

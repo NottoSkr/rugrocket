@@ -1,3 +1,99 @@
-# New repo
+# Rug Rocket
 
-This repo was created by a Cursor cloud agent.
+Real-time multiplayer Solana crash game for **MagicBlock Solana Blitz v11** (*Play the Market: Entertainment Finance*).
+
+The rocket rides a live green pump.fun-style candle. Everyone in the lobby shares the same round. Cash out and your handle ejects with a parachute. Stay too long and the red god-candle prints **DEV DUMPED**. Mid-flight **2x BOOST** doubles your personal climb and halves your personal rug window.
+
+## Play
+
+```bash
+npm install
+npm run dev
+```
+
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000).
+
+- **1-Click Instant Play** starts immediately with **10.00 test SOL**. No wallet required.
+- Live trench bots bet, boost, eject, and get rugged so a solo judge still sees a full lobby. Toggle bots from the lobby panel.
+- Phantom / Solflare connect on **Solana Devnet**. The HUD talks to MagicBlock ER `https://devnet.magicblock.app` and Magic Router `https://devnet-router.magicblock.app`.
+
+Round loop: ~6s betting countdown, shared flight, crash, VRF proof drawer, then the next candle.
+
+## MagicBlock architecture
+
+Judges care about two MagicBlock primitives. Both are implemented in `programs/rug-rocket`.
+
+### Ephemeral Rollups
+
+Public ER validators still run MagicBlock validator **1.1.1**, so the program pins `ephemeral-rollups-sdk` **0.18.2** (the 0.20 line targets validator 2.0 / `devnet-us` only).
+
+1. Base layer creates the `Round` PDA and `PlayerBet` PDAs, escrows SOL in the vault, and requests VRF.
+2. `delegate_round` / `delegate_bet` call `delegate_pda` and hand those accounts to an ER validator (`MAS1Dt9qreoRMQ14YQuhg8UTZMMzDdKhmkZMECCzk57` on `devnet-as`, or the validator passed in remaining accounts).
+3. On the rollup, `join_round`, `toggle_boost`, and `cash_out` execute with ER latency and zero user fees.
+4. `commit_round` calls `commit_accounts`. After the crash, `undelegate_round` calls `commit_and_undelegate_accounts` so final state lands back on Solana Devnet.
+5. `settle_payout` pays cashed-out players from the vault on the base layer.
+
+`#[ephemeral]` injects the undelegation callback. `#[delegate]` and `#[commit]` inject the MagicBlock account metas.
+
+### VRF crash point
+
+`request_randomness` CPIs into MagicBlock VRF. The callback `callback_crash` is gated by `#[vrf_callback]`, so only this program's scoped VRF identity can write the crash point.
+
+- Base-layer queue: `Cuj97ggrhhidhbu39TijNVqE74xvKJ69gDervRUXAxGh`
+- ER queue: `5hBR571xnXppuCPveTrctfTU7tJLSN94nq7kv7FRK5Tc`
+
+Crash derivation (same in Rust and TypeScript):
+
+1. Read the first 8 VRF bytes as a little-endian `u64`.
+2. If `sample % 33 == 0`, the round insta-rugs at `1.00x`.
+3. Otherwise `crash_bps = max(100, (2^32 * 99) / ((sample >> 32) + 1))`, capped at `10_000.00x`.
+
+The proof drawer shows the caller seed, VRF bytes, SHA-256, crash point, and derivation after every round. Instant Play uses the same formula against a locally generated 32-byte draw so the UI is inspectable before a wallet is connected. The on-chain path is the MagicBlock VRF callback.
+
+### 2x BOOST
+
+While riding, a player can toggle boost:
+
+- Personal multiplier = `1 + (chart - 1) * 2`
+- If the personal multiplier reaches the hidden crash point, that player blows out even if the chart candle is still green
+- The HUD heat meter rises faster under boost
+
+## Program layout
+
+| Account | Seeds | Role |
+| --- | --- | --- |
+| `Config` | `["config"]` | Authority and next round id |
+| Vault | `["vault"]` | Escrowed lamports |
+| `Round` | `["round", round_id]` | Status, VRF bytes, crash point |
+| `PlayerBet` | `["bet", round, player]` | Stake, boost, cash-out, payout |
+
+Instructions: `initialize`, `open_round`, `request_randomness`, `callback_crash`, `prepare_bet`, `deposit`, `join_round`, `toggle_boost`, `start_flight`, `cash_out`, `crash_round`, `settle_payout`, `delegate_round`, `delegate_bet`, `commit_round`, `undelegate_round`, `commit_bet`, `undelegate_bet`.
+
+Program id: `7eBPkKSGuG5zrUA4PpHkHbpopKGzD7Lhbg4yq6yjA9te`
+
+The matching program keypair stays local at `keys/rug_rocket-keypair.json` and is gitignored. `scripts/deploy-devnet.sh` copies it into `target/deploy` before `anchor deploy`.
+
+## Build and deploy
+
+Toolchain used here: Rust 1.89, Solana 3.1.10, Anchor 1.0.2.
+
+```bash
+# unit tests for crash math
+npm run anchor:test
+
+# compile the SBF program
+anchor build
+
+# deploy to Devnet (needs a funded ~/.config/solana/id.json)
+bash scripts/deploy-devnet.sh
+```
+
+The program compiles to `target/deploy/rug_rocket.so`. The IDL is checked in at `idl/rug_rocket.json`.
+
+This environment built the program and passed the crash-math unit tests. The public Devnet faucet returned a rate-limit error, so the program is not deployed yet. Fund `~/.config/solana/id.json` from [https://faucet.solana.com](https://faucet.solana.com) and rerun the script.
+
+## Web stack
+
+Next.js App Router, TypeScript, Tailwind CSS, HTML5 canvas at 60fps, SSE lobby state with a polling fallback, Solana Wallet Adapter.
+
+The live lobby is the shared multiplayer session for the hosted demo. The Anchor program is the on-chain settlement and MagicBlock execution path.

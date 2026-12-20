@@ -1,0 +1,436 @@
+import { createHash, randomBytes } from "crypto";
+import {
+  chartMultiplier,
+  crashPointFromRandomness,
+  exitLabel,
+  personalMultiplier,
+  timeToCrashMs,
+} from "./crash";
+import type {
+  GameSnapshot,
+  HistoryItem,
+  LobbyPlayer,
+  Phase,
+  PlayerWallet,
+  VrfProof,
+} from "./types";
+
+const BETTING_MS = 6_000;
+const CRASH_HOLD_MS = 4_800;
+const STARTING_BALANCE = 10;
+const BOT_HANDLES = [
+  "trenchfox",
+  "solbunny",
+  "devwatch",
+  "candlekid",
+  "rugradar",
+  "pumpghost",
+  "jeetcaster",
+  "based ape",
+];
+
+interface InternalPlayer extends LobbyPlayer {
+  balance: number;
+  mode: "demo" | "wallet";
+  cashTarget: number | null;
+  boostAt: number | null;
+}
+
+interface RoundState {
+  roundId: number;
+  phase: Phase;
+  phaseEndsAt: number;
+  flightStartedAt: number | null;
+  crashPoint: number;
+  randomness: Uint8Array;
+  callerSeed: Uint8Array;
+  hash: string;
+  crashAt: number | null;
+}
+
+class GameEngine {
+  private players = new Map<string, InternalPlayer>();
+  private history: HistoryItem[] = [];
+  private proof: VrfProof | null = null;
+  private botsEnabled = true;
+  private round: RoundState;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private listeners = new Set<(snap: GameSnapshot) => void>();
+
+  constructor() {
+    this.round = this.freshRound(1, Date.now());
+    this.spawnBots();
+    this.start();
+  }
+
+  start() {
+    if (this.timer) return;
+    this.timer = setInterval(() => this.tick(), 50);
+  }
+
+  subscribe(fn: (snap: GameSnapshot) => void) {
+    this.listeners.add(fn);
+    fn(this.snapshot());
+    return () => this.listeners.delete(fn);
+  }
+
+  setBots(enabled: boolean) {
+    this.botsEnabled = enabled;
+    for (const player of this.players.values()) {
+      if (!player.bot) continue;
+      if (!enabled) {
+        player.status = "idle";
+        player.bet = 0;
+        player.boost = false;
+      }
+    }
+    this.emit();
+  }
+
+  ensurePlayer(id: string, handle: string, mode: "demo" | "wallet"): PlayerWallet {
+    let player = this.players.get(id);
+    if (!player) {
+      player = this.makePlayer(id, handle, false, mode);
+      this.players.set(id, player);
+    } else {
+      player.handle = handle.slice(0, 18) || player.handle;
+      player.mode = mode;
+    }
+    this.emit();
+    return this.walletOf(player);
+  }
+
+  placeBet(id: string, amount: number) {
+    const player = this.require(id);
+    if (this.round.phase !== "betting") throw new Error("Betting is closed");
+    if (player.status === "betting") throw new Error("Already in this round");
+    const bet = Math.round(amount * 100) / 100;
+    if (!(bet >= 0.05) || bet > player.balance) throw new Error("Invalid bet");
+    player.balance = round2(player.balance - bet);
+    player.bet = bet;
+    player.status = "betting";
+    player.boost = false;
+    player.cashoutAt = null;
+    player.payout = 0;
+    player.label = null;
+    player.ejectAt = null;
+    this.emit();
+    return this.walletOf(player);
+  }
+
+  toggleBoost(id: string) {
+    const player = this.require(id);
+    if (this.round.phase !== "flying" || player.status !== "riding") {
+      throw new Error("Boost is only live mid-flight");
+    }
+    player.boost = !player.boost;
+    this.emit();
+    return { boost: player.boost };
+  }
+
+  cashOut(id: string) {
+    const player = this.require(id);
+    if (this.round.phase !== "flying" || player.status !== "riding") {
+      throw new Error("Nothing to cash out");
+    }
+    const chart = this.currentChart();
+    const personal = personalMultiplier(chart, player.boost);
+    if (personal >= this.round.crashPoint) {
+      this.rug(player, personal >= this.round.crashPoint && player.boost ? "blown" : "rugged");
+      throw new Error("Too late — DEV DUMPED");
+    }
+    this.lockCashout(player, personal);
+    this.emit();
+    return this.walletOf(player);
+  }
+
+  wallet(id: string): PlayerWallet | null {
+    const player = this.players.get(id);
+    return player ? this.walletOf(player) : null;
+  }
+
+  snapshot(): GameSnapshot {
+    const now = Date.now();
+    const multiplier =
+      this.round.phase === "flying"
+        ? this.currentChart()
+        : this.round.phase === "crashed"
+          ? this.round.crashPoint
+          : 1;
+    return {
+      serverTime: now,
+      roundId: this.round.roundId,
+      phase: this.round.phase,
+      phaseEndsAt: this.round.phaseEndsAt,
+      flightStartedAt: this.round.flightStartedAt,
+      multiplier,
+      crashPoint: this.round.phase === "crashed" ? this.round.crashPoint : null,
+      countdownMs: Math.max(0, this.round.phaseEndsAt - now),
+      players: [...this.players.values()].map((p) => this.publicPlayer(p)),
+      history: this.history.slice(0, 16),
+      proof: this.proof,
+      botsEnabled: this.botsEnabled,
+      pot: [...this.players.values()].reduce((sum, p) => sum + (p.bet || 0), 0),
+    };
+  }
+
+  private startRoundClock() {
+    const now = Date.now();
+    this.round = this.freshRound(this.round.roundId + 1, now);
+    for (const player of this.players.values()) {
+      player.bet = 0;
+      player.boost = false;
+      player.cashoutAt = null;
+      player.payout = 0;
+      player.label = null;
+      player.ejectAt = null;
+      player.cashTarget = null;
+      player.boostAt = null;
+      player.status = "idle";
+    }
+    this.proof = null;
+    this.scheduleBots();
+  }
+
+  private tick() {
+    const now = Date.now();
+    if (this.round.phase === "betting") {
+      this.runBots(now);
+      if (now >= this.round.phaseEndsAt) this.launch(now);
+    } else if (this.round.phase === "flying") {
+      this.runBots(now);
+      this.checkBlowouts();
+      if (this.round.crashAt && now >= this.round.crashAt) this.crash(now);
+    } else if (this.round.phase === "crashed" && now >= this.round.phaseEndsAt) {
+      this.startRoundClock();
+    }
+    this.emit();
+  }
+
+  private launch(now: number) {
+    for (const player of this.players.values()) {
+      if (player.status === "betting") player.status = "riding";
+    }
+    this.round.phase = "flying";
+    this.round.flightStartedAt = now;
+    this.round.crashAt = now + timeToCrashMs(this.round.crashPoint);
+    this.round.phaseEndsAt = this.round.crashAt;
+  }
+
+  private crash(now: number) {
+    const chart = this.round.crashPoint;
+    for (const player of this.players.values()) {
+      if (player.status === "riding") {
+        const personal = personalMultiplier(chart, player.boost);
+        this.rug(player, player.boost && personal >= chart ? "blown" : "rugged");
+      }
+    }
+    this.round.phase = "crashed";
+    this.round.phaseEndsAt = now + CRASH_HOLD_MS;
+    this.proof = {
+      roundId: this.round.roundId,
+      callerSeed: hex(this.round.callerSeed),
+      randomness: hex(this.round.randomness),
+      hash: this.round.hash,
+      crashPoint: this.round.crashPoint,
+      derivation: derivationText(this.round.randomness, this.round.crashPoint),
+      source: "demo-vrf",
+      queue: "MagicBlock VRF · DEFAULT_EPHEMERAL_QUEUE 5hBR571xnXppuCPveTrctfTU7tJLSN94nq7kv7FRK5Tc",
+    };
+    this.history.unshift({
+      roundId: this.round.roundId,
+      crashPoint: this.round.crashPoint,
+      hash: this.round.hash,
+    });
+    this.history = this.history.slice(0, 24);
+  }
+
+  private checkBlowouts() {
+    const chart = this.currentChart();
+    for (const player of this.players.values()) {
+      if (player.status !== "riding" || !player.boost) continue;
+      const personal = personalMultiplier(chart, true);
+      if (personal >= this.round.crashPoint) this.rug(player, "blown");
+    }
+  }
+
+  private runBots(now: number) {
+    if (!this.botsEnabled) return;
+    for (const player of this.players.values()) {
+      if (!player.bot) continue;
+      if (this.round.phase === "betting" && player.status === "idle" && player.cashTarget) {
+        if (now >= (player.ejectAt ?? 0)) {
+          const amount = Math.min(player.balance, player.cashTarget > 4 ? 0.4 : 0.2);
+          if (amount >= 0.05 && player.balance >= amount) {
+            player.balance = round2(player.balance - amount);
+            player.bet = amount;
+            player.status = "betting";
+            player.ejectAt = null;
+          }
+        }
+      }
+      if (this.round.phase === "flying" && player.status === "riding") {
+        if (player.boostAt && !player.boost && now >= player.boostAt) {
+          player.boost = true;
+        }
+        const chart = this.currentChart();
+        const personal = personalMultiplier(chart, player.boost);
+        if (player.cashTarget && personal >= player.cashTarget && personal < this.round.crashPoint) {
+          this.lockCashout(player, personal);
+        }
+      }
+    }
+  }
+
+  private scheduleBots() {
+    if (!this.botsEnabled) return;
+    const now = Date.now();
+    for (const player of this.players.values()) {
+      if (!player.bot) continue;
+      if (player.balance < 0.2) player.balance = STARTING_BALANCE;
+      const joins = Math.random() > 0.18;
+      player.cashTarget = joins ? 1.15 + Math.random() * 4.8 : null;
+      player.ejectAt = joins ? now + 400 + Math.random() * 4_200 : null;
+      player.boostAt =
+        joins && Math.random() > 0.55
+          ? now + BETTING_MS + 700 + Math.random() * 2_400
+          : null;
+    }
+  }
+
+  private spawnBots() {
+    BOT_HANDLES.forEach((handle, i) => {
+      const id = `bot-${i}`;
+      this.players.set(id, this.makePlayer(id, handle, true, "demo"));
+    });
+    this.scheduleBots();
+  }
+
+  private freshRound(roundId: number, now: number): RoundState {
+    const callerSeed = randomBytes(32);
+    const randomness = randomBytes(32);
+    const hash = createHash("sha256").update(randomness).digest("hex");
+    const crashPoint = crashPointFromRandomness(randomness);
+    return {
+      roundId,
+      phase: "betting",
+      phaseEndsAt: now + BETTING_MS,
+      flightStartedAt: null,
+      crashPoint,
+      randomness,
+      callerSeed,
+      hash,
+      crashAt: null,
+    };
+  }
+
+  private currentChart() {
+    if (!this.round.flightStartedAt) return 1;
+    return chartMultiplier(Date.now() - this.round.flightStartedAt);
+  }
+
+  private lockCashout(player: InternalPlayer, personal: number) {
+    player.status = "cashed";
+    player.cashoutAt = personal;
+    player.payout = round2(player.bet * personal);
+    player.balance = round2(player.balance + player.payout);
+    player.label = exitLabel(personal);
+    player.ejectAt = Date.now();
+  }
+
+  private rug(player: InternalPlayer, status: "rugged" | "blown") {
+    player.status = status;
+    player.cashoutAt = null;
+    player.payout = 0;
+    player.label = status === "blown" ? "BOOST BLOWN" : "RUGGED";
+    player.ejectAt = Date.now();
+  }
+
+  private makePlayer(
+    id: string,
+    handle: string,
+    bot: boolean,
+    mode: "demo" | "wallet",
+  ): InternalPlayer {
+    return {
+      id,
+      handle,
+      hue: hashHue(id),
+      bot,
+      bet: 0,
+      status: "idle",
+      boost: false,
+      cashoutAt: null,
+      payout: 0,
+      label: null,
+      ejectAt: null,
+      balance: STARTING_BALANCE,
+      mode,
+      cashTarget: null,
+      boostAt: null,
+    };
+  }
+
+  private publicPlayer(player: InternalPlayer): LobbyPlayer {
+    return {
+      id: player.id,
+      handle: player.handle,
+      hue: player.hue,
+      bot: player.bot,
+      bet: player.bet,
+      status: player.status,
+      boost: player.boost,
+      cashoutAt: player.cashoutAt,
+      payout: player.payout,
+      label: player.label,
+      ejectAt: player.ejectAt,
+    };
+  }
+
+  private walletOf(player: InternalPlayer): PlayerWallet {
+    return {
+      id: player.id,
+      handle: player.handle,
+      balance: player.balance,
+      mode: player.mode,
+    };
+  }
+
+  private require(id: string) {
+    const player = this.players.get(id);
+    if (!player) throw new Error("Join the lobby first");
+    return player;
+  }
+
+  private emit() {
+    const snap = this.snapshot();
+    for (const listener of this.listeners) listener(snap);
+  }
+}
+
+function round2(n: number) {
+  return Math.round(n * 100) / 100;
+}
+
+function hex(bytes: Uint8Array) {
+  return Buffer.from(bytes).toString("hex");
+}
+
+function hashHue(id: string) {
+  let h = 0;
+  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+  return h % 360;
+}
+
+function derivationText(randomness: Uint8Array, crashPoint: number) {
+  const head = Buffer.from(randomness.slice(0, 8)).toString("hex");
+  return `crash = f(vrf[0..8]=${head}) → ${crashPoint.toFixed(2)}x · 1% house edge · insta-rug when sample % 33 == 0`;
+}
+
+const globalKey = "__rugRocketEngine__";
+
+export function getEngine(): GameEngine {
+  const g = globalThis as typeof globalThis & { [globalKey]?: GameEngine };
+  if (!g[globalKey]) g[globalKey] = new GameEngine();
+  return g[globalKey];
+}
