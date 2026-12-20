@@ -38,6 +38,36 @@ function jsonWithCookies(body: unknown, status: number, cookies: Array<string | 
   return appendCookies(Response.json(body, { status }), cookies);
 }
 
+async function readBodyLimited(request: Request, maxBytes: number): Promise<string | null> {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
 function roomFromBody(raw: unknown) {
   if (raw == null || raw === "") return PUBLIC_ROOM;
   const roomId = normalizeRoomId(raw);
@@ -69,12 +99,17 @@ export async function POST(request: Request) {
   const cookieless = requestIsCookieless(request);
   try {
     // Hard cap on request bodies: game actions are tiny JSON objects.
-    const declared = Number(request.headers.get("content-length") ?? "0");
-    if (declared > MAX_BODY_BYTES) {
-      return jsonWithCookies({ error: "Request too large" }, 413, [client.setCookie]);
+    // Count bytes while reading so a missing or false Content-Length cannot
+    // skip the limit, including chunked transfers.
+    const declaredHeader = request.headers.get("content-length");
+    if (declaredHeader != null && declaredHeader !== "") {
+      const declared = Number(declaredHeader);
+      if (!Number.isFinite(declared) || declared > MAX_BODY_BYTES) {
+        return jsonWithCookies({ error: "Request too large" }, 413, [client.setCookie]);
+      }
     }
-    const raw = await request.text();
-    if (new TextEncoder().encode(raw).length > MAX_BODY_BYTES) {
+    const raw = await readBodyLimited(request, MAX_BODY_BYTES);
+    if (raw == null) {
       return jsonWithCookies({ error: "Request too large" }, 413, [client.setCookie]);
     }
     let parsed: unknown;
