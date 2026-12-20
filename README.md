@@ -13,7 +13,7 @@ npm run dev
 
 Open [http://127.0.0.1:3000](http://127.0.0.1:3000).
 
-- **1-Click Instant Play** starts immediately with **10.00 test SOL**. No wallet required.
+- Opening the app seats the player automatically with **10.00 test SOL**. No wallet or join button is required. If a restart drops the seat, the next bet rejoins a fresh seat and retries.
 - Live trench bots bet, boost, eject, and get rugged so a solo judge still sees a full lobby. Toggle bots from the lobby panel.
 - Phantom / Solflare connect on **Solana Devnet**. The HUD talks to MagicBlock ER `https://devnet.magicblock.app` and Magic Router `https://devnet-router.magicblock.app`.
 
@@ -50,7 +50,7 @@ Crash derivation (same in Rust and TypeScript):
 
 The proof drawer shows the caller seed, VRF bytes, SHA-256, crash point, and derivation after every round. Instant Play labels that drawer **Demo VRF — Instant Play** because the live lobby uses a locally generated 32-byte draw with the same formula. An on-chain round labels the drawer **On-chain MagicBlock VRF — Solana Devnet**.
 
-Lobby seats are capped at 32 human players. A seat resumes only when the caller presents that seat's signed HttpOnly session cookie. A join without a valid cookie always creates a new seat. Idle sessions drop after 90 seconds. The Trench Bots toggle is a local view filter and does not change the shared lobby. The live feed hides the crash point, crash time, and VRF proof until the round crashes, and caps concurrent connections globally.
+Lobby seats are capped at 32 human players. A seat resumes only when the caller presents that seat's signed HttpOnly session cookie. A join without a valid cookie always creates a new seat and a new signed cookie. A stale cookie never attaches to another player's seat. Idle sessions drop after 90 seconds. The Trench Bots toggle is a local view filter and does not change the shared lobby. The live feed hides the crash point, crash time, and VRF proof until the round crashes, and caps concurrent connections globally.
 
 `initialize` accepts only the program upgrade authority. Round delegation, commit, and undelegation require the config authority. `refund_escrow` returns unjoined deposits, excess escrow, and stakes stuck in a stalled round.
 

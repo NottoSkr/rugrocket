@@ -27,18 +27,30 @@ export function RugRocketApp() {
   const [showBots, setShowBots] = useState(true);
   const [dismissedResultRound, setDismissedResultRound] = useState<number | null>(null);
   const resultCardRef = useRef<HTMLDivElement | null>(null);
-  const join = useCallback(async (mode: "demo" | "wallet", handle: string) => {
-    const res = await fetch("/api/action", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "same-origin",
-      body: JSON.stringify({ type: "join", handle, mode }),
+  const joinInFlight = useRef<Promise<string> | null>(null);
+  const join = useCallback((mode: "demo" | "wallet", handle: string) => {
+    const previous = joinInFlight.current;
+    const run = (async () => {
+      if (previous) await previous.catch(() => undefined);
+      const res = await fetch("/api/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ type: "join", handle, mode }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Join failed");
+      const id = json.wallet?.id as string | undefined;
+      if (!id) throw new Error("Join failed");
+      setWallet(json.wallet);
+      setSnapshot(json.snapshot);
+      setPlayerId(id);
+      return id;
+    })();
+    joinInFlight.current = run;
+    return run.finally(() => {
+      if (joinInFlight.current === run) joinInFlight.current = null;
     });
-    const json = await res.json();
-    if (!res.ok) throw new Error(json.error || "Join failed");
-    setWallet(json.wallet);
-    setSnapshot(json.snapshot);
-    setPlayerId(json.wallet?.id ?? null);
   }, []);
 
   useEffect(() => {
@@ -100,21 +112,10 @@ export function RugRocketApp() {
   }, [connection, publicKey]);
 
   useEffect(() => {
-    fetch("/api/action", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "same-origin",
-      body: JSON.stringify({ type: "wallet" }),
-    })
-      .then((r) => r.json())
-      .then((json) => {
-        if (json.wallet) {
-          setWallet(json.wallet);
-          setPlayerId(json.wallet.id);
-        }
-      })
-      .catch(() => undefined);
-  }, []);
+    join("demo", "you").catch((error) => {
+      setError(error instanceof Error ? error.message : "Join failed");
+    });
+  }, [join]);
 
   useEffect(() => {
     if (!playerId) return;
@@ -128,6 +129,7 @@ export function RugRocketApp() {
         .then((r) => r.json())
         .then((json) => {
           if (json.wallet) setWallet(json.wallet);
+          else join("demo", "you").catch(() => undefined);
         })
         .catch(() => undefined);
     };
@@ -162,25 +164,32 @@ export function RugRocketApp() {
   }, [showResult, lastResult?.roundId]);
 
   async function act(type: string, extra: Record<string, unknown> = {}) {
-    if (!playerId) return;
     setError(null);
-    const res = await fetch("/api/action", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "same-origin",
-      body: JSON.stringify({ type, ...extra }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      setError(json.error || "Action failed");
-      return;
+    const send = () =>
+      fetch("/api/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ type, ...extra }),
+      });
+    try {
+      if (!playerId) await join("demo", "you");
+      let res = await send();
+      let json = await res.json();
+      if (res.status === 401) {
+        await join("demo", "you");
+        res = await send();
+        json = await res.json();
+      }
+      if (!res.ok) {
+        setError(json.error || "Action failed");
+        return;
+      }
+      if (json.wallet) setWallet(json.wallet);
+      if (json.snapshot) setSnapshot(json.snapshot);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Action failed");
     }
-    if (json.wallet) setWallet(json.wallet);
-    if (json.snapshot) setSnapshot(json.snapshot);
-  }
-
-  async function startDemo() {
-    await join("demo", "you");
   }
 
   async function startWallet() {
@@ -232,33 +241,10 @@ export function RugRocketApp() {
           </div>
           <div className={`relative w-full ${showResult ? "h-[168px] sm:h-[200px] md:h-[240px]" : "h-[300px] sm:h-[420px] md:h-[520px]"}`}>
             <GameCanvas snapshot={visibleSnapshot} selfId={playerId} />
-            {playerId && snapshot?.phase === "betting" && (
+            {snapshot?.phase === "betting" && (
               <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center px-3">
                 <div className="rounded-full border border-[#14F195]/40 bg-[#090B10]/85 px-4 py-2 text-center font-mono text-xs tracking-[0.16em] text-[#14F195]">
                   PREPARE FOR NEXT ROUND · {(countdown / 1000).toFixed(1)}s
-                </div>
-              </div>
-            )}
-            {!playerId && (
-              <div className="absolute inset-0 flex items-center justify-center bg-[#090B10]/70 p-6">
-                <div className="w-full max-w-md rounded-xl border border-[#14F195]/40 bg-[#0C1018] p-6 text-center shadow-[0_0_40px_rgba(20,241,149,0.12)]">
-                  <div className="font-mono text-sm text-[#14F195]">INSTANT PLAY</div>
-                  <p className="mt-2 text-sm text-white/70">
-                    Judges can ride a round in seconds. Demo mode starts with 10.00 test SOL. No wallet required.
-                  </p>
-                  <button
-                    onClick={() => startDemo().catch((e) => setError(String(e)))}
-                    className="mt-5 w-full rounded bg-[#14F195] px-4 py-3 font-mono text-sm font-bold text-[#04140C]"
-                  >
-                    1-CLICK INSTANT PLAY
-                  </button>
-                  <button
-                    onClick={() => startWallet().catch((e) => setError(String(e)))}
-                    disabled={!connected}
-                    className="mt-2 w-full rounded border border-white/20 px-4 py-3 font-mono text-sm disabled:opacity-40"
-                  >
-                    {connected ? "ENTER WITH CONNECTED WALLET" : "CONNECT PHANTOM / SOLFLARE FOR DEVNET"}
-                  </button>
                 </div>
               </div>
             )}
@@ -321,8 +307,16 @@ export function RugRocketApp() {
               ))}
             </div>
 
+            {connected && wallet?.mode !== "wallet" && (
+              <button
+                onClick={() => startWallet().catch((e) => setError(String(e)))}
+                className="mt-3 w-full rounded border border-white/20 py-2 font-mono text-xs"
+              >
+                PLAY WITH CONNECTED WALLET
+              </button>
+            )}
             <button
-              disabled={!playerId || snapshot?.phase !== "betting" || me?.status === "betting"}
+              disabled={snapshot?.phase !== "betting" || me?.status === "betting"}
               onClick={() => act("bet", { amount: Number(bet) })}
               className="mt-3 w-full rounded bg-[#14F195] py-3 font-mono text-sm font-bold text-[#04140C] disabled:opacity-30"
             >
