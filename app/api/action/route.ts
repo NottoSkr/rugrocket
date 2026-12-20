@@ -32,6 +32,8 @@ import {
 
 export const dynamic = "force-dynamic";
 
+const MAX_BODY_BYTES = 4096;
+
 function jsonWithCookies(body: unknown, status: number, cookies: Array<string | null>) {
   return appendCookies(Response.json(body, { status }), cookies);
 }
@@ -66,7 +68,25 @@ export async function POST(request: Request) {
   const peerKey = requestPeerKey(request);
   const cookieless = requestIsCookieless(request);
   try {
-    const body = (await request.json()) as {
+    // Hard cap on request bodies: game actions are tiny JSON objects.
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    if (declared > MAX_BODY_BYTES) {
+      return jsonWithCookies({ error: "Request too large" }, 413, [client.setCookie]);
+    }
+    const raw = await request.text();
+    if (new TextEncoder().encode(raw).length > MAX_BODY_BYTES) {
+      return jsonWithCookies({ error: "Request too large" }, 413, [client.setCookie]);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return jsonWithCookies({ error: "Invalid request" }, 400, [client.setCookie]);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return jsonWithCookies({ error: "Invalid request" }, 400, [client.setCookie]);
+    }
+    const body = parsed as {
       type?: string;
       handle?: string;
       amount?: number;

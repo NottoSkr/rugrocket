@@ -46,6 +46,8 @@ export function RugRocketApp() {
   const [holdToFly, setHoldToFly] = useState(false);
   const [holding, setHolding] = useState(false);
   const [inviteCopied, setInviteCopied] = useState(false);
+  const [cashPending, setCashPending] = useState(false);
+  const [firstRound, setFirstRound] = useState<number | null>(null);
   const holdArmed = useRef(false);
   const cashSentAt = useRef(0);
   const cashRequested = useRef(false);
@@ -276,13 +278,16 @@ export function RugRocketApp() {
   const lastResult = me?.lastResult ?? null;
   const overheatedNow =
     lastResult?.outcome === "blown" && snapshot != null && lastResult.roundId === snapshot.roundId;
+  // The result card stays up until the player closes it (or bets again).
+  // It is no longer tied to the crash hold, so it survives into the next round.
   const resultReady =
-    Boolean(lastResult) &&
     snapshot != null &&
     lastResult != null &&
-    lastResult.roundId === snapshot.roundId &&
-    (overheatedNow || snapshot.phase === "crashed");
+    firstRound != null &&
+    lastResult.roundId >= firstRound &&
+    (overheatedNow || lastResult.roundId < snapshot.roundId || snapshot.phase === "crashed");
   const showResult = Boolean(resultReady && lastResult && dismissedResultRound !== lastResult.roundId);
+  const lockedIn = me?.status === "cashed" && me.cashoutAt != null && snapshot?.phase === "flying";
   const seatedThisRound = me?.status === "betting" || me?.status === "riding";
   const canBet = snapshot?.phase === "betting" && !seatedThisRound;
   const canRide = Boolean(snapshot?.phase === "flying" && me?.status === "riding");
@@ -304,6 +309,7 @@ export function RugRocketApp() {
     if (type === "boost" && cashRequested.current) return;
     if (type === "bet" && betInFlight.current) return;
     if (type === "bet") betInFlight.current = true;
+    if (type === "cashout") setCashPending(true);
     setError(null);
     if (type === "bet" && lastResult) setDismissedResultRound(lastResult.roundId);
     const send = () =>
@@ -333,16 +339,17 @@ export function RugRocketApp() {
           return;
         }
         if (type === "boost" && cashRequested.current) return;
-        setError(json.error || "Action failed");
+        setError(friendlyError(type, json.error));
         await reconcileSeat().catch(() => undefined);
         return;
       }
       applyActionPayload(json);
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Action failed");
+      setError(friendlyError(type, error instanceof Error ? error.message : "", true));
       await reconcileSeat().catch(() => undefined);
     } finally {
       if (type === "bet") betInFlight.current = false;
+      if (type === "cashout") setCashPending(false);
     }
   }
 
@@ -444,10 +451,10 @@ export function RugRocketApp() {
 
   useEffect(() => {
     if (snapshot?.roundId == null) return;
+    setFirstRound((value) => value ?? snapshot.roundId);
     if (seenRound.current != null && seenRound.current !== snapshot.roundId) {
-      setError(null);
-      setDismissedResultRound(null);
       cashRequested.current = false;
+      setCashPending(false);
       betInFlight.current = false;
       holdArmed.current = false;
       setHolding(false);
@@ -458,6 +465,13 @@ export function RugRocketApp() {
       setDismissedResultRound(lastResult.roundId);
     }
   }, [snapshot?.phase, snapshot?.roundId, me?.status, lastResult?.roundId]);
+
+  // Every error becomes a readable toast above the action bar, then clears.
+  useEffect(() => {
+    if (!error) return;
+    const id = window.setTimeout(() => setError(null), 3800);
+    return () => window.clearTimeout(id);
+  }, [error]);
 
   useEffect(() => {
     if (!holding || !holdToFly) return;
@@ -617,6 +631,29 @@ export function RugRocketApp() {
                 </div>
               </div>
             )}
+            {lockedIn && me && !showResult && (
+              <div className="pointer-events-none absolute inset-x-0 top-[38%] z-20 flex justify-center px-3">
+                <div className="lock-pop rounded-2xl border-2 border-[#14F195] bg-[#04170f]/90 px-5 py-3 text-center shadow-[0_0_36px_rgba(20,241,149,0.45)] backdrop-blur-md">
+                  <div className="text-[11px] font-bold tracking-[0.22em] text-[#7dffc8]">CASHED OUT · LOCKED IN</div>
+                  <div className="mt-1 font-display tabular text-4xl font-bold leading-none text-[#14F195]">
+                    {formatMult(me.cashoutAt ?? 1)}
+                  </div>
+                  <div className="mt-1.5 tabular text-[12px] font-semibold text-white/80">
+                    Up to {me.payout.toFixed(2)} SOL · split with survivors at crash
+                  </div>
+                </div>
+              </div>
+            )}
+            {error && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-3 z-30 flex justify-center px-3">
+                <div
+                  role="alert"
+                  className="max-w-[340px] rounded-2xl border border-[#FF3B5C]/70 bg-[#22060d]/95 px-4 py-2.5 text-center text-[13px] font-semibold leading-snug text-[#FFD2D9] shadow-[0_0_28px_rgba(255,59,92,0.4)]"
+                >
+                  {error}
+                </div>
+              </div>
+            )}
             {showResult && lastResult && (
               <div className="absolute inset-0 z-20 flex items-end bg-black/35 p-2 backdrop-blur-[2px] sm:items-center sm:justify-center sm:p-4">
                 <RoundResultCard
@@ -763,7 +800,7 @@ export function RugRocketApp() {
                       </span>
                     ) : (
                       <>
-                        Cash out
+                        {cashPending ? "Cashing out…" : "Cash out"}
                         <span className="tabular ml-1.5 inline-block w-[52px] text-[13px] font-semibold opacity-80">
                           {formatMult(personal)}
                         </span>
@@ -785,6 +822,16 @@ export function RugRocketApp() {
                     />
                     {ridingBoost ? "Boost on" : "2x Boost"}
                   </button>
+                </div>
+              ) : lockedIn && me ? (
+                <div
+                  data-action="locked-in"
+                  className="flex h-full w-full items-center justify-center gap-2 rounded-2xl border-2 border-[#14F195]/80 bg-[#14F195]/10 text-[14px] font-bold text-[#14F195]"
+                >
+                  <span aria-hidden>✓</span>
+                  <span className="tabular">
+                    Locked {formatMult(me.cashoutAt ?? 1)} · up to {me.payout.toFixed(2)} SOL
+                  </span>
                 </div>
               ) : flying || snapshot?.phase === "crashed" ? (
                 <button
@@ -822,11 +869,13 @@ export function RugRocketApp() {
               )}
             </div>
 
-            <p className="mt-2 h-4 shrink-0 truncate text-xs font-medium text-[#FF8A9A]">{error ?? ""}</p>
+            <p className="mt-2 h-4 shrink-0 truncate text-xs font-medium text-white/50">
+              {cashPending ? "Sending cash-out…" : ""}
+            </p>
             <p className="h-4 shrink-0 truncate text-xs font-medium text-[#7dffc8]">
               {me?.label && snapshot?.phase === "flying"
                 ? me.cashoutAt
-                  ? `Locked ${me.cashoutAt.toFixed(2)}x · ${me.label} · est ${me.payout.toFixed(2)} SOL`
+                  ? `Locked ${me.cashoutAt.toFixed(2)}x · ${me.label} · up to ${me.payout.toFixed(2)} SOL`
                   : me.label
                 : ""}
             </p>
@@ -930,6 +979,22 @@ export function RugRocketApp() {
   );
 }
 
+function friendlyError(type: string, raw: unknown, network = false) {
+  const message = String(raw || "");
+  if (network || /failed to fetch|load failed|network/i.test(message)) {
+    return type === "cashout"
+      ? "Network hiccup — cash-out not confirmed. Check your status and tap again if still riding."
+      : "Network hiccup — try again.";
+  }
+  if (type === "cashout") {
+    if (/dev dumped|too late/i.test(message)) return "Too late — it rugged before your cash-out landed.";
+    if (/overheat/i.test(message)) return "Overheated — the boost blew before your cash-out landed.";
+    if (/nothing to cash out/i.test(message)) return "Nothing to cash out — you're not riding this flight.";
+    if (/too many/i.test(message)) return "Slow down — too many cash-out taps.";
+  }
+  return message || "Action failed";
+}
+
 function LobbyPanel({
   riders,
   riderCount,
@@ -1004,7 +1069,8 @@ function RoundResultCard({
   onVerify: () => void;
   onClose: () => void;
 }) {
-  const won = result.outcome === "cashed";
+  const survived = result.outcome === "cashed";
+  const won = survived && result.net >= 0;
   const net = `${result.net >= 0 ? "+" : ""}${result.net.toFixed(2)} SOL`;
   const prep =
     phase === "betting"
@@ -1024,11 +1090,16 @@ function RoundResultCard({
         ×
       </button>
       <div className="text-[10px] font-semibold tracking-[0.18em] text-white/40">Last round {result.roundId}</div>
-      {won ? (
+      {survived ? (
         <>
-          <div className="mt-2 font-display text-3xl font-bold tracking-tight text-[#14F195]">You won</div>
-          <div className="mt-1 text-sm font-medium text-[#14F195]/80">
+          <div
+            className={`mt-2 font-display text-3xl font-bold tracking-tight ${won ? "text-[#14F195]" : "text-[#FFB020]"}`}
+          >
+            {won ? "You won" : "Survived — outpaced"}
+          </div>
+          <div className={`mt-1 text-sm font-medium ${won ? "text-[#14F195]/80" : "text-[#FFB020]/85"}`}>
             Cashed out @ {result.multiplier.toFixed(2)}x
+            {!won && " · later exits took more of the pot"}
           </div>
         </>
       ) : (
@@ -1036,21 +1107,25 @@ function RoundResultCard({
           {result.outcome === "blown" ? "OVERHEATED!" : `Rugged @ ${result.multiplier.toFixed(2)}x`}
         </div>
       )}
-      <div className={`mt-3 font-display tabular text-5xl font-bold leading-none ${won ? "text-[#14F195]" : "text-[#FF3B5C]"}`}>
+      <div
+        className={`mt-3 font-display tabular text-5xl font-bold leading-none ${
+          won ? "text-[#14F195]" : survived ? "text-[#FFB020]" : "text-[#FF3B5C]"
+        }`}
+      >
         {net}
       </div>
       <div className="mt-4 flex items-center justify-center gap-6 text-sm font-medium text-white/80">
         <span className="tabular">Bet {result.bet.toFixed(2)} SOL</span>
         <span className="tabular">Payout {result.payout.toFixed(2)} SOL</span>
       </div>
-      {won && (
+      {survived && (
         <div className="mt-2 text-xs font-semibold tracking-[0.08em] text-white/55">
           Share {result.sharePct.toFixed(2)}% of the PvP pot
         </div>
       )}
       <p className="mt-3 text-[11px] font-medium tracking-[0.08em] text-white/45">{prep}</p>
       <button type="button" onClick={onClose} className="btn-cta btn-bet mt-4 w-full py-3 text-sm">
-        Ready for next round
+        Close · Play next
       </button>
       {canVerify && (
         <button
