@@ -6,6 +6,15 @@ import {
   personalMultiplier,
   timeToCrashMs,
 } from "./crash";
+import {
+  LOBBY_CAPACITY,
+  fromCents,
+  settleRoundPot,
+  sharePercent,
+  survivorWeight,
+  toCents,
+} from "./payout";
+import { dropOrphanSessions, dropSessionsForPlayers } from "./session";
 import type {
   GameSnapshot,
   HistoryItem,
@@ -18,7 +27,7 @@ import type {
 const BETTING_MS = 10_000;
 const CRASH_HOLD_MS = 5_000;
 const STARTING_BALANCE = 10;
-const MAX_HUMAN_PLAYERS = 32;
+const MAX_PLAYERS = LOBBY_CAPACITY;
 const STALE_PLAYER_MS = 90_000;
 const BOT_HANDLES = [
   "trenchfox",
@@ -49,6 +58,7 @@ interface RoundState {
   callerSeed: Uint8Array;
   hash: string;
   crashAt: number | null;
+  carryover: number;
 }
 
 class GameEngine {
@@ -56,6 +66,7 @@ class GameEngine {
   private history: HistoryItem[] = [];
   private proof: VrfProof | null = null;
   private botsEnabled = true;
+  private carryoverJackpot = 0;
   private round: RoundState;
   private timer: ReturnType<typeof setInterval> | null = null;
   private listeners = new Set<(snap: GameSnapshot) => void>();
@@ -70,6 +81,13 @@ class GameEngine {
   start() {
     if (this.timer) return;
     this.timer = setInterval(() => this.tick(), 50);
+  }
+
+  stop() {
+    if (!this.timer) return;
+    clearInterval(this.timer);
+    this.timer = null;
+    this.listeners.clear();
   }
 
   subscribe(fn: (snap: GameSnapshot) => void) {
@@ -111,7 +129,11 @@ class GameEngine {
         removed.push(player.id);
       }
     }
-    if (removed.length > 0) this.emit();
+    if (removed.length > 0) {
+      dropSessionsForPlayers(removed);
+      this.emit();
+    }
+    dropOrphanSessions((id) => this.players.has(id));
     return removed;
   }
 
@@ -119,8 +141,7 @@ class GameEngine {
     this.pruneStale();
     let player = this.players.get(id);
     if (!player) {
-      const humans = [...this.players.values()].filter((entry) => !entry.bot).length;
-      if (humans >= MAX_HUMAN_PLAYERS) throw new Error("Lobby is full");
+      if (this.players.size >= MAX_PLAYERS) throw new Error("Lobby is full");
       player = this.makePlayer(id, handle, false, mode);
       this.players.set(id, player);
     } else {
@@ -207,13 +228,18 @@ class GameEngine {
       history: this.history.slice(0, 16),
       proof: crashed ? this.proof : null,
       botsEnabled: this.botsEnabled,
-      pot: [...this.players.values()].reduce((sum, p) => sum + (p.bet || 0), 0),
+      pot: this.roundPot(),
+      carryoverJackpot: this.round.carryover,
+      survivorCount: [...this.players.values()].filter((player) => player.status === "cashed").length,
+      riderCount: [...this.players.values()].filter((player) => player.bet > 0).length,
+      lobbyCapacity: LOBBY_CAPACITY,
     };
   }
 
   private startRoundClock() {
     const now = Date.now();
     this.round = this.freshRound(this.round.roundId + 1, now);
+    this.carryoverJackpot = 0;
     for (const player of this.players.values()) {
       player.bet = 0;
       player.boost = false;
@@ -268,19 +294,7 @@ class GameEngine {
     }
     this.round.phase = "crashed";
     this.round.phaseEndsAt = now + CRASH_HOLD_MS;
-    for (const player of this.players.values()) {
-      if (player.bet <= 0 || player.lastResult?.roundId === this.round.roundId) continue;
-      if (player.status === "cashed" && player.cashoutAt) {
-        player.lastResult = {
-          roundId: this.round.roundId,
-          outcome: "cashed",
-          multiplier: player.cashoutAt,
-          bet: player.bet,
-          payout: player.payout,
-          net: round2(player.payout - player.bet),
-        };
-      }
-    }
+    this.settleRound();
     this.proof = {
       roundId: this.round.roundId,
       callerSeed: hex(this.round.callerSeed),
@@ -334,6 +348,7 @@ class GameEngine {
         }
       }
     }
+    if (this.round.phase === "flying") this.refreshEstimates();
   }
 
   private scheduleBots() {
@@ -375,29 +390,84 @@ class GameEngine {
       callerSeed,
       hash,
       crashAt: null,
+      carryover: this.carryoverJackpot,
     };
+  }
+
+  private roundPot() {
+    const bets = [...this.players.values()].reduce((sum, player) => sum + (player.bet || 0), 0);
+    return fromCents(toCents(bets) + toCents(this.round.carryover));
+  }
+
+  private refreshEstimates() {
+    const survivors = [...this.players.values()].filter(
+      (player) => player.status === "cashed" && player.cashoutAt,
+    );
+    const weights = survivors.map((player) =>
+      survivorWeight(toCents(player.bet), player.cashoutAt ?? 0),
+    );
+    const settled = settleRoundPot(toCents(this.roundPot()), weights);
+    survivors.forEach((player, index) => {
+      player.payout = fromCents(settled.payouts[index] ?? 0n);
+    });
+  }
+
+  private settleRound() {
+    const survivors = [...this.players.values()].filter(
+      (player) => player.status === "cashed" && player.cashoutAt && player.bet > 0,
+    );
+    const weights = survivors.map((player) =>
+      survivorWeight(toCents(player.bet), player.cashoutAt ?? 0),
+    );
+    const potCents = toCents(this.roundPot());
+    const settled = settleRoundPot(potCents, weights);
+    if (survivors.length === 0) {
+      this.carryoverJackpot = fromCents(settled.rolloverCents);
+    } else {
+      this.carryoverJackpot = 0;
+      survivors.forEach((player, index) => {
+        const payout = fromCents(settled.payouts[index] ?? 0n);
+        player.payout = payout;
+        player.balance = round2(player.balance + payout);
+        player.lastResult = {
+          roundId: this.round.roundId,
+          outcome: "cashed",
+          multiplier: player.cashoutAt ?? 1,
+          bet: player.bet,
+          payout,
+          net: round2(payout - player.bet),
+          sharePct: sharePercent(settled.payouts[index] ?? 0n, settled.distributableCents),
+        };
+      });
+    }
+    for (const player of this.players.values()) {
+      if (player.bet <= 0 || player.lastResult?.roundId === this.round.roundId) continue;
+      player.lastResult = {
+        roundId: this.round.roundId,
+        outcome: player.status === "blown" ? "blown" : "rugged",
+        multiplier: player.status === "blown" ? personalMultiplier(this.round.crashPoint, true) : this.round.crashPoint,
+        bet: player.bet,
+        payout: 0,
+        net: round2(-player.bet),
+        sharePct: 0,
+      };
+    }
   }
 
   private currentChart() {
     if (!this.round.flightStartedAt) return 1;
-    return chartMultiplier(Date.now() - this.round.flightStartedAt);
+    const elapsed = Date.now() - this.round.flightStartedAt;
+    return chartMultiplier(Number.isFinite(elapsed) ? elapsed : 0);
   }
 
   private lockCashout(player: InternalPlayer, personal: number) {
     player.status = "cashed";
     player.cashoutAt = personal;
-    player.payout = round2(player.bet * personal);
-    player.balance = round2(player.balance + player.payout);
+    player.payout = 0;
     player.label = exitLabel(personal);
     player.ejectAt = Date.now();
-    player.lastResult = {
-      roundId: this.round.roundId,
-      outcome: "cashed",
-      multiplier: personal,
-      bet: player.bet,
-      payout: player.payout,
-      net: round2(player.payout - player.bet),
-    };
+    player.lastResult = null;
+    this.refreshEstimates();
   }
 
   private rug(player: InternalPlayer, status: "rugged" | "blown") {
@@ -417,6 +487,7 @@ class GameEngine {
       bet: player.bet,
       payout: 0,
       net: round2(-player.bet),
+      sharePct: 0,
     };
   }
 
@@ -505,9 +576,18 @@ function derivationText(randomness: Uint8Array, crashPoint: number) {
 }
 
 const globalKey = "__rugRocketEngine__";
+const versionKey = "__rugRocketEngineVersion__";
+const ENGINE_VERSION = 4;
 
 export function getEngine(): GameEngine {
-  const g = globalThis as typeof globalThis & { [globalKey]?: GameEngine };
-  if (!g[globalKey]) g[globalKey] = new GameEngine();
+  const g = globalThis as typeof globalThis & {
+    [globalKey]?: GameEngine;
+    [versionKey]?: number;
+  };
+  if (!g[globalKey] || g[versionKey] !== ENGINE_VERSION) {
+    g[globalKey]?.stop();
+    g[globalKey] = new GameEngine();
+    g[versionKey] = ENGINE_VERSION;
+  }
   return g[globalKey];
 }

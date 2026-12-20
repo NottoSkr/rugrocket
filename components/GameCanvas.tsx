@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { chartMultiplier, personalMultiplier } from "@/lib/game/crash";
 import type { GameTheme } from "@/lib/game/themes";
 import type { GameSnapshot, LobbyPlayer } from "@/lib/game/types";
+import { drawCraft, drawExhaust, drawWorld, flightPose, worldScroll } from "./flightArt";
 
 interface Particle {
   x: number;
@@ -27,11 +28,6 @@ interface Chute {
   born: number;
   rugged: boolean;
   slot: number;
-}
-
-interface Point {
-  x: number;
-  y: number;
 }
 
 export function GameCanvas({
@@ -173,7 +169,15 @@ function drawFrame(
     ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
   }
 
-  drawSky(ctx, w, h, theme, t);
+  const previewElapsed =
+    snap?.phase === "flying" && snap.flightStartedAt
+      ? Date.now() - snap.flightStartedAt
+      : snap?.phase === "crashed" && snap.flightStartedAt
+        ? Math.max(0, (snap.serverTime || Date.now()) - snap.flightStartedAt)
+        : 0;
+  const previewMult =
+    !snap || snap.phase === "betting" ? 1 : snap.phase === "crashed" ? (snap.crashPoint ?? snap.multiplier) : chartMultiplier(previewElapsed);
+  drawWorld(ctx, w, h, theme, t, worldScroll(previewElapsed, previewMult, snap?.phase ?? "betting", t));
   drawAtmosphere(ctx, w, h, theme, t, fx);
 
   if (!snap) {
@@ -209,26 +213,27 @@ function drawFrame(
         ? (snap.crashPoint ?? snap.multiplier)
         : chartMultiplier(elapsed);
 
-  const pointAt = (ms: number) => flightPoint(w, h, ms, snap.phase === "betting" ? 1 : chartMultiplier(ms));
-  const here = snap.phase === "betting" ? flightPoint(w, h, 0, 1) : pointAt(elapsed);
-  const prev = snap.phase === "betting" ? { x: here.x - 24, y: here.y + 4 } : pointAt(Math.max(0, elapsed - 48));
-  const angle = Math.atan2(here.y - prev.y, here.x - prev.x);
+  const pose = flightPose(w, h, elapsed, snap.phase, t, heat);
+  const here = { x: pose.x, y: pose.y };
+  const angle = pose.angle;
 
-  if (theme.atmosphere === "stadium") drawYardLines(ctx, w, h);
-
-  if (snap.phase === "betting" && fx.chutes.length > 0) fx.setChutes([]);
+  if (snap.phase === "betting") {
+    if (fx.chutes.length > 0) fx.setChutes([]);
+    fx.chutes = [];
+  }
 
   if (snap.phase !== "betting") {
-    drawTrail(ctx, w, h, elapsed, liveMult, theme, boosted);
+    drawExhaust(ctx, pose, theme, boosted, t);
   }
 
   for (const player of snap.players) {
-    if (!player.ejectAt) continue;
+    if (snap.phase === "betting" || !player.ejectAt) continue;
     const key = `${snap.roundId}:${player.id}:${player.status}`;
     if (fx.seen.has(key)) continue;
     if (player.status === "cashed" || player.status === "rugged" || player.status === "blown") {
       fx.seen.add(key);
       const slot = fx.chutes.length;
+      if (fx.chutes.length >= 12 && player.id !== selfId) continue;
       fx.chutes.push({
         id: player.id,
         handle: player.handle,
@@ -259,20 +264,7 @@ function drawFrame(
   }
 
   if (snap.phase === "flying") {
-    const count = boosted ? 5 : 2;
-    for (let i = 0; i < count; i++) {
-      fx.particles.push({
-        x: here.x - Math.cos(angle) * 22,
-        y: here.y - Math.sin(angle) * 22,
-        vx: -Math.cos(angle) * (1.6 + Math.random() * 2.2) + (Math.random() - 0.5),
-        vy: -Math.sin(angle) * (1.6 + Math.random() * 2.2) + (Math.random() - 0.5),
-        life: 1,
-        size: boosted ? 3.2 : 2.2,
-        color: boosted ? (i % 2 ? "#ff4fd8" : "#ffd166") : theme.trail,
-        kind: "thrust",
-      });
-    }
-    if (boosted) drawSpeedLines(ctx, w, h, angle, t);
+    if (boosted) drawSpeedLines(ctx, w, h, angle, t, worldScroll(elapsed, liveMult, snap.phase, t));
   }
 
   if (snap.phase === "crashed" && !fx.exploded) {
@@ -332,7 +324,7 @@ function drawFrame(
   }
 
   if (snap.phase !== "crashed") {
-    drawVehicle(ctx, here.x, here.y, angle, snap.phase === "flying", boosted, t, theme, heat, w);
+    drawCraft(ctx, pose, theme, snap.phase === "flying", boosted, t, heat, w);
   }
 
   const nextChutes: Chute[] = [];
@@ -356,75 +348,6 @@ function drawFrame(
   }
 
   ctx.restore();
-}
-
-function flightPoint(w: number, h: number, elapsedMs: number, mult: number): Point {
-  const travel = Math.min(1, elapsedMs / 16000);
-  const climb = Math.min(1, Math.log(Math.max(1, mult)) / Math.log(14));
-  const x = w * (0.16 + travel * 0.68);
-  const y = h * (0.74 - climb * 0.5 - Math.sin(travel * Math.PI) * 0.04);
-  return { x, y };
-}
-
-function drawSky(ctx: CanvasRenderingContext2D, w: number, h: number, theme: GameTheme, t: number) {
-  const sky = ctx.createLinearGradient(0, 0, 0, h);
-  sky.addColorStop(0, theme.skyTop);
-  sky.addColorStop(1, theme.skyBottom);
-  ctx.fillStyle = sky;
-  ctx.fillRect(0, 0, w, h);
-
-  const glow = ctx.createRadialGradient(w * 0.72, h * 0.18, 10, w * 0.72, h * 0.18, w * 0.45);
-  glow.addColorStop(0, `${theme.accent}33`);
-  glow.addColorStop(1, "transparent");
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, w, h);
-
-  if (theme.atmosphere === "stadium") {
-    for (const x of [w * 0.18, w * 0.5, w * 0.82]) {
-      const beam = ctx.createLinearGradient(x, 0, x, h);
-      beam.addColorStop(0, "rgba(255,255,255,0.16)");
-      beam.addColorStop(1, "transparent");
-      ctx.fillStyle = beam;
-      ctx.beginPath();
-      ctx.moveTo(x - 18, 0);
-      ctx.lineTo(x + 18, 0);
-      ctx.lineTo(x + 70, h);
-      ctx.lineTo(x - 70, h);
-      ctx.closePath();
-      ctx.fill();
-    }
-  }
-
-  if (theme.atmosphere === "grid") {
-    ctx.strokeStyle = "rgba(153, 69, 255, 0.16)";
-    ctx.lineWidth = 1;
-    const drift = (t / 40) % 36;
-    for (let x = -36; x < w + 36; x += 36) {
-      ctx.beginPath();
-      ctx.moveTo(x + drift, h * 0.42);
-      ctx.lineTo(x + drift - 40, h);
-      ctx.stroke();
-    }
-    for (let y = h * 0.46; y < h; y += 22) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-      ctx.stroke();
-    }
-  }
-
-  if (theme.atmosphere === "fireworks" && Math.floor(t / 900) % 2 === 0) {
-    const burstX = w * (0.2 + ((Math.floor(t / 900) * 37) % 60) / 100);
-    const burstY = h * 0.18;
-    ctx.strokeStyle = "rgba(245, 196, 81, 0.35)";
-    for (let i = 0; i < 8; i++) {
-      const ang = (i / 8) * Math.PI * 2;
-      ctx.beginPath();
-      ctx.moveTo(burstX, burstY);
-      ctx.lineTo(burstX + Math.cos(ang) * 16, burstY + Math.sin(ang) * 16);
-      ctx.stroke();
-    }
-  }
 }
 
 function drawAtmosphere(
@@ -465,213 +388,24 @@ function drawAtmosphere(
   void t;
 }
 
-function drawYardLines(ctx: CanvasRenderingContext2D, w: number, h: number) {
-  const marks = [
-    { label: "10 YD / 2x", y: h * 0.62 },
-    { label: "50 YD / 5x", y: h * 0.42 },
-    { label: "TD / 10x", y: h * 0.24 },
-  ];
-  ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
-  for (const mark of marks) {
-    ctx.strokeStyle = "rgba(62, 224, 255, 0.22)";
-    ctx.beginPath();
-    ctx.moveTo(16, mark.y);
-    ctx.lineTo(w - 16, mark.y);
-    ctx.stroke();
-    ctx.fillStyle = "rgba(255, 246, 216, 0.7)";
-    ctx.fillText(mark.label, 18, mark.y - 4);
-  }
-}
-
-function drawTrail(
+function drawSpeedLines(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
-  elapsed: number,
-  liveMult: number,
-  theme: GameTheme,
-  boosted: boolean,
+  angle: number,
+  t: number,
+  scroll: number,
 ) {
-  const steps = Math.max(10, Math.floor(elapsed / 36));
-  ctx.beginPath();
-  for (let i = 0; i <= steps; i++) {
-    const ms = (elapsed * i) / steps;
-    const point = flightPoint(w, h, ms, Math.min(chartMultiplier(ms), liveMult));
-    if (i === 0) ctx.moveTo(point.x, point.y);
-    else ctx.lineTo(point.x, point.y);
-  }
-  ctx.strokeStyle = boosted ? "#ff4fd8" : theme.trail;
-  ctx.lineWidth = 8;
-  ctx.shadowColor = boosted ? "#ffd166" : theme.trail;
-  ctx.shadowBlur = 18;
-  ctx.stroke();
-  ctx.strokeStyle = theme.trailCore;
-  ctx.lineWidth = 2.2;
-  ctx.shadowBlur = 8;
-  ctx.stroke();
-  ctx.shadowBlur = 0;
-}
-
-function drawSpeedLines(ctx: CanvasRenderingContext2D, w: number, h: number, angle: number, t: number) {
-  ctx.strokeStyle = "rgba(255, 209, 102, 0.28)";
+  ctx.strokeStyle = "rgba(255, 209, 102, 0.32)";
   ctx.lineWidth = 1.4;
-  for (let i = 0; i < 10; i++) {
-    const y = ((t / 8 + i * 47) % h);
-    const x = (t / 3 + i * 80) % w;
+  for (let i = 0; i < 12; i++) {
+    const y = (t / 6 + i * 47 + scroll) % h;
+    const x = (t / 2 + i * 80 + scroll * 0.4) % w;
     ctx.beginPath();
     ctx.moveTo(x, y);
-    ctx.lineTo(x - Math.cos(angle) * 28, y - Math.sin(angle) * 10);
+    ctx.lineTo(x - Math.cos(angle) * 34, y - Math.sin(angle) * 16);
     ctx.stroke();
   }
-}
-
-function drawVehicle(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  angle: number,
-  flying: boolean,
-  boosted: boolean,
-  t: number,
-  theme: GameTheme,
-  heat: number,
-  w: number,
-) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.rotate(angle);
-  const scale = w < 520 ? 1.55 : 1.9;
-  ctx.scale(scale, scale);
-  if (boosted) {
-    ctx.shadowColor = heat > 0.6 ? "#ff4fd8" : "#ffd166";
-    ctx.shadowBlur = 18 + heat * 16;
-  }
-  if (theme.vehicle === "sleigh") drawSleigh(ctx, flying, boosted, t);
-  else if (theme.vehicle === "football") drawFootball(ctx, flying, boosted, t);
-  else if (theme.vehicle === "gold-rocket") drawGoldRocket(ctx, flying, boosted, t);
-  else drawCyberRocket(ctx, flying, boosted, t);
-  ctx.restore();
-}
-
-function flame(ctx: CanvasRenderingContext2D, boosted: boolean, t: number, color: string) {
-  const len = (boosted ? 26 : 16) + Math.sin(t / 40) * 4;
-  const grad = ctx.createLinearGradient(-16, 0, -16 - len, 0);
-  grad.addColorStop(0, "#ffffff");
-  grad.addColorStop(0.35, boosted ? "#ff4fd8" : color);
-  grad.addColorStop(1, "transparent");
-  ctx.fillStyle = grad;
-  ctx.beginPath();
-  ctx.moveTo(-14, -5);
-  ctx.lineTo(-14 - len, 0);
-  ctx.lineTo(-14, 5);
-  ctx.closePath();
-  ctx.fill();
-}
-
-function drawSleigh(ctx: CanvasRenderingContext2D, flying: boolean, boosted: boolean, t: number) {
-  if (flying) flame(ctx, boosted, t, "#7df9ff");
-  ctx.fillStyle = "#9be7ff";
-  ctx.beginPath();
-  ctx.ellipse(34, -2, 8, 4, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillRect(28, -1, 8, 2);
-  ctx.strokeStyle = "#f6d37a";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(-16, 8);
-  ctx.quadraticCurveTo(0, 14, 18, 8);
-  ctx.stroke();
-  ctx.fillStyle = "#ff3b5c";
-  ctx.beginPath();
-  ctx.moveTo(-16, 4);
-  ctx.quadraticCurveTo(-8, -12, 10, -8);
-  ctx.lineTo(18, 2);
-  ctx.quadraticCurveTo(4, 8, -16, 4);
-  ctx.fill();
-  ctx.fillStyle = "#f6d37a";
-  ctx.fillRect(-4, -10, 8, 4);
-  ctx.fillStyle = "#fff4d2";
-  ctx.beginPath();
-  ctx.arc(2, -12, 3, 0, Math.PI * 2);
-  ctx.fill();
-}
-
-function drawFootball(ctx: CanvasRenderingContext2D, flying: boolean, boosted: boolean, t: number) {
-  if (flying) flame(ctx, boosted, t, "#ffb020");
-  ctx.rotate(Math.sin(t / 180) * 0.25);
-  ctx.fillStyle = "#c47a3a";
-  ctx.beginPath();
-  ctx.ellipse(0, 0, 20, 11, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = "#3ee0ff";
-  ctx.lineWidth = 1.6;
-  ctx.stroke();
-  ctx.strokeStyle = "#fff6d8";
-  ctx.beginPath();
-  ctx.moveTo(-8, 0);
-  ctx.lineTo(8, 0);
-  ctx.stroke();
-  for (const x of [-4, 0, 4]) {
-    ctx.beginPath();
-    ctx.moveTo(x, -3);
-    ctx.lineTo(x, 3);
-    ctx.stroke();
-  }
-}
-
-function drawGoldRocket(ctx: CanvasRenderingContext2D, flying: boolean, boosted: boolean, t: number) {
-  if (flying) flame(ctx, boosted, t, "#f5c451");
-  ctx.fillStyle = "#f5c451";
-  ctx.beginPath();
-  ctx.moveTo(22, 0);
-  ctx.lineTo(-8, -8);
-  ctx.lineTo(-14, 0);
-  ctx.lineTo(-8, 8);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = "#fff4cc";
-  ctx.fillRect(-6, -3, 12, 6);
-  ctx.fillStyle = "#ffefb0";
-  ctx.beginPath();
-  ctx.moveTo(-8, -8);
-  ctx.lineTo(-16, -14);
-  ctx.lineTo(-4, -6);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(-8, 8);
-  ctx.lineTo(-16, 14);
-  ctx.lineTo(-4, 6);
-  ctx.fill();
-}
-
-function drawCyberRocket(ctx: CanvasRenderingContext2D, flying: boolean, boosted: boolean, t: number) {
-  if (flying) flame(ctx, boosted, t, "#14f195");
-  ctx.fillStyle = "#d7fff1";
-  ctx.beginPath();
-  ctx.moveTo(22, 0);
-  ctx.lineTo(-6, -9);
-  ctx.lineTo(-12, -3);
-  ctx.lineTo(-12, 3);
-  ctx.lineTo(-6, 9);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = "#14f195";
-  ctx.fillRect(-8, -3, 10, 6);
-  ctx.fillStyle = "#9945ff";
-  ctx.beginPath();
-  ctx.moveTo(-4, -8);
-  ctx.lineTo(-16, -15);
-  ctx.lineTo(-8, -4);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(-4, 8);
-  ctx.lineTo(-16, 15);
-  ctx.lineTo(-8, 4);
-  ctx.fill();
-  ctx.fillStyle = `rgba(20, 241, 149, ${0.55 + Math.sin(t / 120) * 0.35})`;
-  ctx.beginPath();
-  ctx.arc(4, 0, 3, 0, Math.PI * 2);
-  ctx.fill();
 }
 
 function drawChute(
@@ -731,7 +465,7 @@ function drawChute(
   }
   if (showLabel) {
     const tag = `${chute.handle} ${chute.label}`;
-    ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "600 10px Inter, sans-serif";
     const tagW = Math.min(width - 16, ctx.measureText(tag).width + 10);
     const tagX = Math.max(-chute.x + 8, Math.min(14, width - chute.x - tagW - 8));
     const tagY = -18;
@@ -753,12 +487,12 @@ function drawEjectTags(
   const self = chutes.find((chute) => chute.id === selfId);
   const others = chutes.filter((chute) => chute.id !== selfId).slice(-2);
   const tags = [...(self ? [self] : []), ...others];
-  ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+  ctx.font = "600 10px Inter, sans-serif";
   tags.forEach((chute, index) => {
     const tag = `${chute.handle} ${chute.label}`;
     const tagW = Math.min(w - 24, ctx.measureText(tag).width + 12);
-    const x = w - tagW - 10;
-    const y = 18 + index * 16;
+    const x = Math.max(10, w - tagW - 14);
+    const y = 42 + index * 16;
     ctx.fillStyle = "rgba(5, 8, 16, 0.72)";
     ctx.fillRect(x, y - 11, tagW, 14);
     ctx.fillStyle = chute.rugged ? "#ffb3bf" : theme.accent;
@@ -776,25 +510,25 @@ function drawHudMultiplier(
 ) {
   const crashed = snap.phase === "crashed";
   const label = snap.phase === "betting" ? "1.00x" : `${liveMult.toFixed(2)}x`;
-  const size = Math.max(28, Math.min(64, h * 0.16));
+  const size = Math.max(32, Math.min(72, h * 0.16));
   ctx.textAlign = "center";
-  ctx.font = `700 ${size}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  ctx.font = `700 ${size}px "Space Grotesk", Inter, sans-serif`;
   ctx.fillStyle = crashed ? "#ff5d78" : theme.accent;
   ctx.shadowColor = ctx.fillStyle;
-  ctx.shadowBlur = 22;
-  ctx.fillText(label, w / 2, h * 0.28);
+  ctx.shadowBlur = 24;
+  ctx.fillText(label, w / 2, h * 0.3);
   ctx.shadowBlur = 0;
   if (crashed) {
-    ctx.font = `700 ${Math.max(16, size * 0.38)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    ctx.font = `700 ${Math.max(16, size * 0.34)}px "Space Grotesk", Inter, sans-serif`;
     ctx.fillStyle = theme.accentAlt;
-    ctx.fillText(theme.crashHeadline, w / 2, Math.min(h - 28, h * 0.28 + size * 0.72));
-    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "rgba(255,255,255,0.7)";
-    ctx.fillText(theme.crashSubhead, w / 2, Math.min(h - 12, h * 0.28 + size * 0.72 + 16));
+    ctx.fillText(theme.crashHeadline, w / 2, Math.min(h - 36, h * 0.3 + size * 0.62));
+    ctx.font = "600 11px Inter, sans-serif";
+    ctx.fillStyle = "rgba(255,255,255,0.72)";
+    ctx.fillText(theme.crashSubhead, w / 2, Math.min(h - 18, h * 0.3 + size * 0.62 + 16));
   } else if (snap.phase === "betting") {
-    ctx.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "rgba(255,255,255,0.7)";
-    ctx.fillText("ARMED", w / 2, h * 0.28 + 22);
+    ctx.font = "600 12px Inter, sans-serif";
+    ctx.fillStyle = "rgba(255,255,255,0.72)";
+    ctx.fillText("Armed", w / 2, h * 0.3 + 22);
   }
   ctx.textAlign = "left";
 }

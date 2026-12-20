@@ -90,6 +90,7 @@
         },
         {
           "name": "round",
+          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -130,6 +131,72 @@
               {
                 "kind": "account",
                 "path": "player"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "close_round_pot",
+      "docs": [
+        "Close the round pot after the crash. Survivors split 98% of this round's",
+        "pot. If nobody survived, the whole pot rolls into the next round."
+      ],
+      "discriminator": [
+        151,
+        241,
+        10,
+        194,
+        111,
+        184,
+        10,
+        163
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "round",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  111,
+                  117,
+                  110,
+                  100
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round.round_id",
+                "account": "Round"
               }
             ]
           }
@@ -778,7 +845,27 @@
           "signer": true
         },
         {
+          "name": "config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
           "name": "round",
+          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -852,6 +939,71 @@
           "type": "u64"
         }
       ]
+    },
+    {
+      "name": "finalize_round",
+      "docs": [
+        "Release leftover fee and dust after every survivor has settled."
+      ],
+      "discriminator": [
+        239,
+        160,
+        254,
+        11,
+        254,
+        144,
+        53,
+        148
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "round",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  111,
+                  117,
+                  110,
+                  100
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round.round_id",
+                "account": "Round"
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
     },
     {
       "name": "initialize",
@@ -1283,7 +1435,27 @@
           "signer": true
         },
         {
+          "name": "config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
           "name": "round",
+          "writable": true,
           "pda": {
             "seeds": [
               {
@@ -1452,6 +1624,25 @@
           "name": "player",
           "writable": true,
           "signer": true
+        },
+        {
+          "name": "config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
         },
         {
           "name": "round",
@@ -1876,6 +2067,16 @@
       "code": 6012,
       "name": "NothingToRefund",
       "msg": "No escrow is available to refund"
+    },
+    {
+      "code": 6013,
+      "name": "RoundInsolvent",
+      "msg": "This round cannot cover the payout without another round's escrow"
+    },
+    {
+      "code": 6014,
+      "name": "LobbyFull",
+      "msg": "Lobby is full"
     }
   ],
   "types": [
@@ -1890,6 +2091,20 @@
           },
           {
             "name": "next_round_id",
+            "type": "u64"
+          },
+          {
+            "name": "locked_lamports",
+            "docs": [
+              "Lamports reserved for rounds that have not finished settlement."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "carryover_lamports",
+            "docs": [
+              "Pot rolled forward after a round with no survivors."
+            ],
             "type": "u64"
           },
           {
@@ -1953,6 +2168,10 @@
             "type": "u64"
           },
           {
+            "name": "weight",
+            "type": "u128"
+          },
+          {
             "name": "settled",
             "type": "bool"
           },
@@ -2013,6 +2232,47 @@
           {
             "name": "total_pot",
             "type": "u64"
+          },
+          {
+            "name": "escrow_lamports",
+            "docs": [
+              "Deposits still reserved for this round. Payouts and refunds for this",
+              "round may use this reserve plus this round's claimed jackpot, never",
+              "another round's reserve."
+            ],
+            "type": "u64"
+          },
+          {
+            "name": "carryover_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "survivor_weight",
+            "type": "u128"
+          },
+          {
+            "name": "survivor_count",
+            "type": "u16"
+          },
+          {
+            "name": "settled_survivors",
+            "type": "u16"
+          },
+          {
+            "name": "player_count",
+            "type": "u16"
+          },
+          {
+            "name": "distributable_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "paid_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "pot_closed",
+            "type": "bool"
           },
           {
             "name": "authority",

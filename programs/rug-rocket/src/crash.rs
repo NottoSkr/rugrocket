@@ -4,6 +4,10 @@
 pub const HOUSE_EDGE_PERCENT: u64 = 1;
 pub const INSTANT_RUG_MODULUS: u64 = 33;
 pub const MAX_CRASH_BPS: u32 = 1_000_000; // 10_000.00x
+pub const MAX_PERSONAL_BPS: u32 = 1_999_900; // boost cap: 1 + (10000 - 1) * 2
+const CHART_STEP_MICROS: u128 = 1_006_018;
+const CHART_SCALE: u128 = 1_000_000;
+const MAX_CHART_STEPS: u64 = 2_000;
 
 /// Derive a crash multiplier in basis points (100 = 1.00x) from 32 VRF bytes.
 pub fn crash_point_bps(randomness: &[u8; 32]) -> u32 {
@@ -25,24 +29,43 @@ pub fn crash_point_bps(randomness: &[u8; 32]) -> u32 {
 
 /// Chart multiplier in bps after `elapsed_ms` of flight.
 /// Integer stand-in for exp(0.12 * t): each 50ms step multiplies by ~1.006018.
+/// The running value stays in u128 and stops at MAX_CRASH_BPS so a long flight
+/// cannot wrap or truncate when the result is narrowed.
 pub fn chart_multiplier_bps(elapsed_ms: u64) -> u32 {
-    let steps = (elapsed_ms / 50).min(4_000);
+    let steps = (elapsed_ms / 50).min(MAX_CHART_STEPS);
     let mut value: u128 = 1_000_000; // 1.000000x in micros
+    let cap_micros = (MAX_CRASH_BPS as u128).saturating_mul(10_000);
     let mut i = 0;
     while i < steps {
-        value = value.saturating_mul(1_006_018) / 1_000_000;
+        let Some(grown) = value.checked_mul(CHART_STEP_MICROS) else {
+            return MAX_CRASH_BPS;
+        };
+        value = grown / CHART_SCALE;
+        if value >= cap_micros {
+            return MAX_CRASH_BPS;
+        }
         i += 1;
     }
-    let bps = (value / 10_000) as u32;
-    bps.max(100)
+    if elapsed_ms / 50 > MAX_CHART_STEPS {
+        return MAX_CRASH_BPS;
+    }
+    let bps = value / 10_000;
+    if bps >= MAX_CRASH_BPS as u128 {
+        MAX_CRASH_BPS
+    } else {
+        (bps as u32).max(100)
+    }
 }
 
 /// Boost doubles the climb above 1.00x.
 pub fn personal_multiplier_bps(chart_bps: u32, boosted: bool) -> u32 {
+    let chart = chart_bps.min(MAX_CRASH_BPS).max(100);
     if !boosted {
-        return chart_bps;
+        return chart;
     }
-    100u32.saturating_add(chart_bps.saturating_sub(100).saturating_mul(2))
+    let climbed = chart.saturating_sub(100);
+    let doubled = climbed.saturating_mul(2);
+    100u32.saturating_add(doubled).min(MAX_PERSONAL_BPS)
 }
 
 #[cfg(test)]
@@ -75,5 +98,16 @@ mod tests {
     fn chart_starts_at_one_and_climbs() {
         assert_eq!(chart_multiplier_bps(0), 100);
         assert!(chart_multiplier_bps(6_000) > 180);
+    }
+
+    #[test]
+    fn chart_caps_instead_of_truncating_on_long_flights() {
+        let early = chart_multiplier_bps(6_000);
+        assert!(early > 180 && early < MAX_CRASH_BPS);
+        assert_eq!(chart_multiplier_bps(146_000), MAX_CRASH_BPS);
+        assert_eq!(chart_multiplier_bps(200_000), MAX_CRASH_BPS);
+        assert_eq!(chart_multiplier_bps(u64::MAX), MAX_CRASH_BPS);
+        assert_eq!(personal_multiplier_bps(MAX_CRASH_BPS, true), MAX_PERSONAL_BPS);
+        assert!(personal_multiplier_bps(u32::MAX, true) <= MAX_PERSONAL_BPS);
     }
 }

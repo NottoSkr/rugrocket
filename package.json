@@ -8,7 +8,8 @@
     "start": "next start --hostname 127.0.0.1 --port 3000",
     "lint": "eslint",
     "anchor:build": "anchor build",
-    "anchor:test": "cargo test --manifest-path programs/rug-rocket/Cargo.toml --lib"
+    "anchor:test": "cargo test --manifest-path programs/rug-rocket/Cargo.toml --lib",
+    "test": "node --experimental-strip-types --test lib/game/payout.test.ts"
   },
   "dependencies": {
     "@magicblock-labs/ephemeral-rollups-sdk": "^0.18.2",

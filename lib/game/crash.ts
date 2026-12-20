@@ -2,6 +2,7 @@ export const GROWTH = 0.12;
 export const HOUSE_EDGE_PERCENT = 1;
 export const INSTANT_RUG_MODULUS = 33;
 export const MAX_CRASH = 10_000;
+export const MAX_PERSONAL = 1 + (MAX_CRASH - 1) * 2;
 
 export function bytesToHex(bytes: Uint8Array | number[]): string {
   return Array.from(bytes)
@@ -32,22 +33,29 @@ export function crashPointFromRandomness(bytes: Uint8Array | number[]): number {
 }
 
 export function chartMultiplier(elapsedMs: number): number {
-  const t = Math.max(0, elapsedMs) / 1000;
-  return Math.max(1, Math.exp(GROWTH * t));
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return 1;
+  const raw = Math.exp(GROWTH * (elapsedMs / 1000));
+  if (!Number.isFinite(raw)) return MAX_CRASH;
+  return Math.min(MAX_CRASH, Math.max(1, raw));
 }
 
 export function personalMultiplier(chart: number, boosted: boolean): number {
-  if (!boosted) return chart;
-  return 1 + (chart - 1) * 2;
+  const safeChart = Number.isFinite(chart) ? Math.min(MAX_CRASH, Math.max(1, chart)) : 1;
+  if (!boosted) return safeChart;
+  const personal = 1 + (safeChart - 1) * 2;
+  if (!Number.isFinite(personal)) return MAX_PERSONAL;
+  return Math.min(MAX_PERSONAL, Math.max(1, personal));
 }
 
 export function timeToCrashMs(crashPoint: number): number {
-  if (crashPoint <= 1) return 400;
-  return (Math.log(crashPoint) / GROWTH) * 1000;
+  const capped = Number.isFinite(crashPoint) ? Math.min(MAX_CRASH, Math.max(1, crashPoint)) : 1;
+  if (capped <= 1) return 400;
+  return (Math.log(capped) / GROWTH) * 1000;
 }
 
 export function formatMult(value: number): string {
-  return `${value.toFixed(2)}x`;
+  const safe = Number.isFinite(value) ? value : 1;
+  return `${safe.toFixed(2)}x`;
 }
 
 export function exitLabel(mult: number): string {
@@ -57,7 +65,7 @@ export function exitLabel(mult: number): string {
 }
 
 export function heatPercent(personal: number, boosted: boolean): number {
-  const climb = Math.max(0, personal - 1);
+  const climb = Math.max(0, (Number.isFinite(personal) ? personal : 1) - 1);
   const raw = boosted ? climb * 22 : climb * 10;
   return Math.max(0, Math.min(100, raw));
 }

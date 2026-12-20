@@ -9,6 +9,7 @@ export interface RoundResult {
   bet: number;
   payout: number;
   net: number;
+  sharePct: number;
 }
 
 export interface LobbyPlayer {
@@ -57,6 +58,10 @@ export interface GameSnapshot {
   proof: VrfProof | null;
   botsEnabled: boolean;
   pot: number;
+  carryoverJackpot: number;
+  survivorCount: number;
+  riderCount: number;
+  lobbyCapacity: number;
 }
 
 export interface PlayerWallet {

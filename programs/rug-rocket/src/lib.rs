@@ -13,8 +13,12 @@ use ephemeral_rollups_sdk::vrf::{
 };
 
 mod crash;
+mod payout;
 
 use crash::{chart_multiplier_bps, crash_point_bps, personal_multiplier_bps};
+use payout::{
+    distributable_pot, round_pot, survivor_payout, survivor_weight, LOBBY_CAPACITY,
+};
 
 declare_id!("7eBPkKSGuG5zrUA4PpHkHbpopKGzD7Lhbg4yq6yjA9te");
 
@@ -47,6 +51,8 @@ pub mod rug_rocket {
         let config = &mut ctx.accounts.config;
         config.authority = ctx.accounts.authority.key();
         config.next_round_id = 1;
+        config.locked_lamports = 0;
+        config.carryover_lamports = 0;
         config.bump = ctx.bumps.config;
         config.vault_bump = ctx.bumps.vault;
         Ok(())
@@ -71,8 +77,18 @@ pub mod rug_rocket {
         round.betting_ends_at = Clock::get()?.unix_timestamp + 6;
         round.flight_started_at = 0;
         round.total_pot = 0;
+        round.escrow_lamports = 0;
+        round.carryover_lamports = config.carryover_lamports;
+        round.survivor_weight = 0;
+        round.survivor_count = 0;
+        round.settled_survivors = 0;
+        round.player_count = 0;
+        round.distributable_lamports = 0;
+        round.paid_lamports = 0;
+        round.pot_closed = false;
         round.bump = ctx.bumps.round;
         round.authority = config.authority;
+        config.carryover_lamports = 0;
         config.next_round_id = config.next_round_id.saturating_add(1);
         msg!("round {} opened", round.round_id);
         Ok(())
@@ -138,6 +154,7 @@ pub mod rug_rocket {
         bet.rugged = false;
         bet.cashout_bps = 0;
         bet.payout = 0;
+        bet.weight = 0;
         bet.settled = false;
         bet.bump = ctx.bumps.player_bet;
         Ok(())
@@ -164,7 +181,20 @@ pub mod rug_rocket {
         )?;
 
         let bet = &mut ctx.accounts.player_bet;
-        bet.escrowed = bet.escrowed.saturating_add(amount);
+        bet.escrowed = bet
+            .escrowed
+            .checked_add(amount)
+            .ok_or(RugError::InvalidAmount)?;
+        let round = &mut ctx.accounts.round;
+        round.escrow_lamports = round
+            .escrow_lamports
+            .checked_add(amount)
+            .ok_or(RugError::InvalidAmount)?;
+        let config = &mut ctx.accounts.config;
+        config.locked_lamports = config
+            .locked_lamports
+            .checked_add(amount)
+            .ok_or(RugError::InvalidAmount)?;
         Ok(())
     }
 
@@ -181,13 +211,19 @@ pub mod rug_rocket {
         require!(!bet.settled, RugError::AlreadyResolved);
         require!(!bet.joined, RugError::AlreadyJoined);
         require!(bet.escrowed >= amount, RugError::InsufficientEscrow);
+        require!(round.player_count < LOBBY_CAPACITY, RugError::LobbyFull);
 
         bet.amount = amount;
         bet.joined = true;
         bet.boost = false;
         bet.cashed_out = false;
         bet.rugged = false;
-        round.total_pot = round.total_pot.saturating_add(amount);
+        bet.weight = 0;
+        round.total_pot = round
+            .total_pot
+            .checked_add(amount)
+            .ok_or(RugError::InvalidAmount)?;
+        round.player_count = round.player_count.saturating_add(1);
         msg!(
             "join_round player={} amount={} round={}",
             bet.player,
@@ -250,16 +286,82 @@ pub mod rug_rocket {
 
         bet.cashed_out = true;
         bet.cashout_bps = personal;
-        bet.payout = bet
-            .amount
-            .saturating_mul(personal as u64)
-            .saturating_div(100);
+        bet.payout = 0;
+        let weight = survivor_weight(bet.amount, personal).ok_or(RugError::InvalidAmount)?;
+        bet.weight = weight;
+        let round = &mut ctx.accounts.round;
+        round.survivor_weight = round
+            .survivor_weight
+            .checked_add(weight)
+            .ok_or(RugError::InvalidAmount)?;
+        round.survivor_count = round
+            .survivor_count
+            .checked_add(1)
+            .ok_or(RugError::InvalidAmount)?;
         msg!(
-            "cash_out player={} mult_bps={} payout={}",
+            "cash_out player={} mult_bps={} weight={}",
             bet.player,
             personal,
-            bet.payout
+            weight
         );
+        Ok(())
+    }
+
+    /// Close the round pot after the crash. Survivors split 98% of this round's
+    /// pot. If nobody survived, the whole pot rolls into the next round.
+    pub fn close_round_pot(ctx: Context<CloseRoundPot>) -> Result<()> {
+        require_keys_eq!(
+            ctx.accounts.authority.key(),
+            ctx.accounts.config.authority,
+            RugError::Unauthorized
+        );
+        let round = &mut ctx.accounts.round;
+        require!(
+            round.status == STATUS_CRASHED || round.status == STATUS_SETTLED,
+            RugError::BadRoundStatus
+        );
+        require!(!round.pot_closed, RugError::AlreadyResolved);
+
+        let pot = round_pot(round.total_pot, round.carryover_lamports).ok_or(RugError::InvalidAmount)?;
+        if round.survivor_count == 0 || round.survivor_weight == 0 {
+            reclassify_round_to_jackpot(&mut ctx.accounts.config, round, pot)?;
+            round.distributable_lamports = 0;
+        } else {
+            let (distributable, _) =
+                distributable_pot(pot, round.survivor_count).ok_or(RugError::InvalidAmount)?;
+            round.distributable_lamports = distributable;
+        }
+        round.pot_closed = true;
+        round.status = STATUS_SETTLED;
+        msg!(
+            "close_round_pot round={} survivors={} distributable={}",
+            round.round_id,
+            round.survivor_count,
+            round.distributable_lamports
+        );
+        Ok(())
+    }
+
+    /// Release leftover fee and dust after every survivor has settled.
+    pub fn finalize_round(ctx: Context<CloseRoundPot>) -> Result<()> {
+        require_keys_eq!(
+            ctx.accounts.authority.key(),
+            ctx.accounts.config.authority,
+            RugError::Unauthorized
+        );
+        let round = &mut ctx.accounts.round;
+        require!(round.pot_closed, RugError::BadRoundStatus);
+        require!(
+            round.settled_survivors == round.survivor_count,
+            RugError::BadRoundStatus
+        );
+        let leftover = round
+            .escrow_lamports
+            .checked_add(round.carryover_lamports)
+            .ok_or(RugError::InvalidAmount)?;
+        if leftover > 0 {
+            release_round_funds(&mut ctx.accounts.config, round, leftover)?;
+        }
         Ok(())
     }
 
@@ -308,16 +410,39 @@ pub mod rug_rocket {
         require!(!bet.settled, RugError::AlreadyResolved);
         require_keys_eq!(bet.player, ctx.accounts.player.key(), RugError::Unauthorized);
 
-        let payout = if bet.cashed_out { bet.payout } else { 0 };
+        require!(ctx.accounts.round.pot_closed, RugError::BadRoundStatus);
+        let payout = if bet.cashed_out {
+            survivor_payout(
+                ctx.accounts.round.distributable_lamports,
+                bet.weight,
+                ctx.accounts.round.survivor_weight,
+            )
+            .ok_or(RugError::InvalidAmount)?
+        } else {
+            0
+        };
+        let paid = ctx.accounts.round.paid_lamports;
+        require!(
+            paid.checked_add(payout).ok_or(RugError::InvalidAmount)?
+                <= ctx.accounts.round.distributable_lamports,
+            RugError::RoundInsolvent
+        );
         if payout > 0 {
-            let vault_info = ctx.accounts.vault.to_account_info();
-            let player_info = ctx.accounts.player.to_account_info();
-            let vault_lamports = vault_info.lamports();
-            require!(vault_lamports >= payout, RugError::InsufficientEscrow);
-            **vault_info.try_borrow_mut_lamports()? -= payout;
-            **player_info.try_borrow_mut_lamports()? += payout;
+            spend_round_funds(
+                &mut ctx.accounts.config,
+                &mut ctx.accounts.round,
+                &ctx.accounts.vault.to_account_info(),
+                &ctx.accounts.player.to_account_info(),
+                payout,
+            )?;
+        }
+        if bet.cashed_out {
+            let round = &mut ctx.accounts.round;
+            round.settled_survivors = round.settled_survivors.saturating_add(1);
         }
 
+        bet.payout = payout;
+        bet.escrowed = 0;
         bet.settled = true;
         if !bet.cashed_out {
             bet.rugged = bet.joined;
@@ -331,36 +456,37 @@ pub mod rug_rocket {
     /// lands) can be reclaimed by the player. A finished round still settles
     /// through `settle_payout`.
     pub fn refund_escrow(ctx: Context<RefundEscrow>) -> Result<()> {
-        let round = &ctx.accounts.round;
+        let round_status = ctx.accounts.round.status;
+        let betting_ends_at = ctx.accounts.round.betting_ends_at;
+        let flight_started_at = ctx.accounts.round.flight_started_at;
         let bet = &mut ctx.accounts.player_bet;
         require!(!bet.settled, RugError::AlreadyResolved);
         require_keys_eq!(bet.player, ctx.accounts.player.key(), RugError::Unauthorized);
 
         let now = Clock::get()?.unix_timestamp;
-        let stalled = match round.status {
-            STATUS_BETTING => now > round.betting_ends_at.saturating_add(VRF_TIMEOUT_SECS),
-            STATUS_FLYING => {
-                now > round
-                    .flight_started_at
-                    .saturating_add(FLIGHT_TIMEOUT_SECS)
-            }
+        let stalled = match round_status {
+            STATUS_BETTING => now > betting_ends_at.saturating_add(VRF_TIMEOUT_SECS),
+            STATUS_FLYING => now > flight_started_at.saturating_add(FLIGHT_TIMEOUT_SECS),
             _ => false,
         };
 
         let refund = if !bet.joined || stalled {
             bet.escrowed
-        } else if round.status == STATUS_CRASHED || round.status == STATUS_SETTLED {
+        } else if round_status == STATUS_CRASHED || round_status == STATUS_SETTLED {
             bet.escrowed.saturating_sub(bet.amount)
         } else {
             bet.escrowed.saturating_sub(bet.amount)
         };
         require!(refund > 0, RugError::NothingToRefund);
+        require!(refund <= bet.escrowed, RugError::InsufficientEscrow);
 
-        let vault_info = ctx.accounts.vault.to_account_info();
-        let player_info = ctx.accounts.player.to_account_info();
-        require!(vault_info.lamports() >= refund, RugError::InsufficientEscrow);
-        **vault_info.try_borrow_mut_lamports()? -= refund;
-        **player_info.try_borrow_mut_lamports()? += refund;
+        release_round_escrow(&mut ctx.accounts.config, &mut ctx.accounts.round, refund)?;
+        pay_from_vault(
+            &ctx.accounts.vault.to_account_info(),
+            &ctx.accounts.player.to_account_info(),
+            refund,
+            ctx.accounts.config.locked_lamports,
+        )?;
 
         bet.escrowed = bet.escrowed.saturating_sub(refund);
         if stalled {
@@ -368,7 +494,7 @@ pub mod rug_rocket {
             bet.joined = false;
             bet.settled = true;
             bet.rugged = false;
-        } else if !bet.joined && round.status != STATUS_BETTING {
+        } else if !bet.joined && round_status != STATUS_BETTING {
             bet.settled = true;
         }
         msg!("refund_escrow player={} amount={}", bet.player, refund);
@@ -567,7 +693,9 @@ pub struct PrepareBet<'info> {
 pub struct Deposit<'info> {
     #[account(mut)]
     pub player: Signer<'info>,
-    #[account(seeds = [ROUND_SEED, round.round_id.to_le_bytes().as_ref()], bump = round.bump)]
+    #[account(mut, seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Account<'info, Config>,
+    #[account(mut, seeds = [ROUND_SEED, round.round_id.to_le_bytes().as_ref()], bump = round.bump)]
     pub round: Account<'info, Round>,
     #[account(
         mut,
@@ -619,7 +747,7 @@ pub struct StartFlight<'info> {
 #[derive(Accounts)]
 pub struct CashOut<'info> {
     pub player: Signer<'info>,
-    #[account(seeds = [ROUND_SEED, round.round_id.to_le_bytes().as_ref()], bump = round.bump)]
+    #[account(mut, seeds = [ROUND_SEED, round.round_id.to_le_bytes().as_ref()], bump = round.bump)]
     pub round: Account<'info, Round>,
     #[account(
         mut,
@@ -645,9 +773,20 @@ pub struct CrashRound<'info> {
 }
 
 #[derive(Accounts)]
+pub struct CloseRoundPot<'info> {
+    pub authority: Signer<'info>,
+    #[account(mut, seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Account<'info, Config>,
+    #[account(mut, seeds = [ROUND_SEED, round.round_id.to_le_bytes().as_ref()], bump = round.bump)]
+    pub round: Account<'info, Round>,
+}
+
+#[derive(Accounts)]
 pub struct SettlePayout<'info> {
     #[account(mut)]
     pub player: Signer<'info>,
+    #[account(mut, seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Account<'info, Config>,
     #[account(mut, seeds = [ROUND_SEED, round.round_id.to_le_bytes().as_ref()], bump = round.bump)]
     pub round: Account<'info, Round>,
     #[account(
@@ -665,7 +804,9 @@ pub struct SettlePayout<'info> {
 pub struct RefundEscrow<'info> {
     #[account(mut)]
     pub player: Signer<'info>,
-    #[account(seeds = [ROUND_SEED, round.round_id.to_le_bytes().as_ref()], bump = round.bump)]
+    #[account(mut, seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Account<'info, Config>,
+    #[account(mut, seeds = [ROUND_SEED, round.round_id.to_le_bytes().as_ref()], bump = round.bump)]
     pub round: Account<'info, Round>,
     #[account(
         mut,
@@ -739,6 +880,10 @@ pub struct CommitBet<'info> {
 pub struct Config {
     pub authority: Pubkey,
     pub next_round_id: u64,
+    /// Lamports reserved for rounds that have not finished settlement.
+    pub locked_lamports: u64,
+    /// Pot rolled forward after a round with no survivors.
+    pub carryover_lamports: u64,
     pub bump: u8,
     pub vault_bump: u8,
 }
@@ -755,6 +900,18 @@ pub struct Round {
     pub betting_ends_at: i64,
     pub flight_started_at: i64,
     pub total_pot: u64,
+    /// Deposits still reserved for this round. Payouts and refunds for this
+    /// round may use this reserve plus this round's claimed jackpot, never
+    /// another round's reserve.
+    pub escrow_lamports: u64,
+    pub carryover_lamports: u64,
+    pub survivor_weight: u128,
+    pub survivor_count: u16,
+    pub settled_survivors: u16,
+    pub player_count: u16,
+    pub distributable_lamports: u64,
+    pub paid_lamports: u64,
+    pub pot_closed: bool,
     pub authority: Pubkey,
     pub bump: u8,
 }
@@ -773,6 +930,7 @@ pub struct PlayerBet {
     pub rugged: bool,
     pub cashout_bps: u32,
     pub payout: u64,
+    pub weight: u128,
     pub settled: bool,
     pub bump: u8,
 }
@@ -805,4 +963,110 @@ pub enum RugError {
     CrashTooEarly,
     #[msg("No escrow is available to refund")]
     NothingToRefund,
+    #[msg("This round cannot cover the payout without another round's escrow")]
+    RoundInsolvent,
+    #[msg("Lobby is full")]
+    LobbyFull,
+}
+
+fn round_reserved(round: &Round) -> Result<u64> {
+    round
+        .escrow_lamports
+        .checked_add(round.carryover_lamports)
+        .ok_or(RugError::InvalidAmount.into())
+}
+
+fn debit_round_reservation(round: &mut Round, amount: u64) -> Result<()> {
+    require!(round_reserved(round)? >= amount, RugError::InsufficientEscrow);
+    let from_carryover = amount.min(round.carryover_lamports);
+    round.carryover_lamports = round
+        .carryover_lamports
+        .checked_sub(from_carryover)
+        .ok_or(RugError::InsufficientEscrow)?;
+    let from_escrow = amount
+        .checked_sub(from_carryover)
+        .ok_or(RugError::InsufficientEscrow)?;
+    round.escrow_lamports = round
+        .escrow_lamports
+        .checked_sub(from_escrow)
+        .ok_or(RugError::InsufficientEscrow)?;
+    Ok(())
+}
+
+fn reclassify_round_to_jackpot(config: &mut Config, round: &mut Round, amount: u64) -> Result<()> {
+    debit_round_reservation(round, amount)?;
+    config.carryover_lamports = config
+        .carryover_lamports
+        .checked_add(amount)
+        .ok_or(RugError::InvalidAmount)?;
+    Ok(())
+}
+
+fn release_round_funds(config: &mut Config, round: &mut Round, amount: u64) -> Result<()> {
+    debit_round_reservation(round, amount)?;
+    require!(config.locked_lamports >= amount, RugError::InsufficientEscrow);
+    config.locked_lamports = config
+        .locked_lamports
+        .checked_sub(amount)
+        .ok_or(RugError::InsufficientEscrow)?;
+    Ok(())
+}
+
+fn spend_round_funds(
+    config: &mut Config,
+    round: &mut Round,
+    vault: &AccountInfo,
+    player: &AccountInfo,
+    amount: u64,
+) -> Result<()> {
+    release_round_funds(config, round, amount)?;
+    round.paid_lamports = round
+        .paid_lamports
+        .checked_add(amount)
+        .ok_or(RugError::InvalidAmount)?;
+    let rent = Rent::get()?.minimum_balance(vault.data_len());
+    let reserved = rent
+        .checked_add(config.locked_lamports)
+        .ok_or(RugError::RoundInsolvent)?;
+    require!(
+        vault.lamports() >= reserved.checked_add(amount).ok_or(RugError::RoundInsolvent)?,
+        RugError::RoundInsolvent
+    );
+    **vault.try_borrow_mut_lamports()? -= amount;
+    **player.try_borrow_mut_lamports()? += amount;
+    Ok(())
+}
+
+fn release_round_escrow(config: &mut Config, round: &mut Round, amount: u64) -> Result<()> {
+    require!(round.escrow_lamports >= amount, RugError::InsufficientEscrow);
+    require!(config.locked_lamports >= amount, RugError::InsufficientEscrow);
+    round.escrow_lamports = round
+        .escrow_lamports
+        .checked_sub(amount)
+        .ok_or(RugError::InsufficientEscrow)?;
+    config.locked_lamports = config
+        .locked_lamports
+        .checked_sub(amount)
+        .ok_or(RugError::InsufficientEscrow)?;
+    Ok(())
+}
+
+fn pay_from_vault(
+    vault: &AccountInfo,
+    player: &AccountInfo,
+    amount: u64,
+    locked_lamports: u64,
+) -> Result<()> {
+    let rent = Rent::get()?.minimum_balance(vault.data_len());
+    let reserved = rent
+        .checked_add(locked_lamports)
+        .ok_or(RugError::RoundInsolvent)?;
+    let available = vault
+        .lamports()
+        .checked_sub(reserved)
+        .ok_or(RugError::RoundInsolvent)?;
+    require!(available >= amount, RugError::RoundInsolvent);
+    **vault.try_borrow_mut_lamports()? -= amount;
+    **player.try_borrow_mut_lamports()? += amount;
+    Ok(())
 }

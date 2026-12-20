@@ -19,6 +19,8 @@ Open [http://127.0.0.1:3000](http://127.0.0.1:3000).
 
 Round loop: 5s post-crash cooldown, 10s **PREPARE FOR NEXT ROUND** betting window, shared flight, crash, then the next candle. A player's last-round result card stays open until they close it. The card leads with the win or loss and net P&L. Fairness proof stays behind a small **Provably Fair · Verify** control.
 
+The lobby holds up to **100** riders. The round pot is every live bet plus any rollover jackpot. Survivors split **98%** of that pot by locked weight (`bet × cash-out multiplier`, including **2x BOOST**). Payouts use floor math so the round never pays more than its own distributable pot. If nobody cashes out, the entire pot rolls into the next round and the HUD shows a jackpot flight banner. Mid-flight, a cash-out locks the multiplier and shows a live estimated payout; the result card shows the settled payout, share of the pot, and net P&L.
+
 ## MagicBlock architecture
 
 Judges care about two MagicBlock primitives. Both are implemented in `programs/rug-rocket`.
@@ -31,7 +33,7 @@ Public ER validators still run MagicBlock validator **1.1.1**, so the program pi
 2. `delegate_round` / `delegate_bet` call `delegate_pda` and hand those accounts to an ER validator (`MAS1Dt9qreoRMQ14YQuhg8UTZMMzDdKhmkZMECCzk57` on `devnet-as`, or the validator passed in remaining accounts).
 3. On the rollup, `join_round`, `toggle_boost`, and `cash_out` execute with ER latency and zero user fees.
 4. `commit_round` calls `commit_accounts`. After the crash, `undelegate_round` calls `commit_and_undelegate_accounts` so final state lands back on Solana Devnet.
-5. `settle_payout` pays cashed-out players from the vault on the base layer.
+5. `close_round_pot` locks this round's distributable amount or rolls a zero-survivor pot into the jackpot. `settle_payout` then pays each survivor from that round's own reserve. A payout cannot spend another active round's locked deposits. `finalize_round` releases leftover fee and dust after every survivor has settled.
 
 `#[ephemeral]` injects the undelegation callback. `#[delegate]` and `#[commit]` inject the MagicBlock account metas.
 
@@ -50,9 +52,11 @@ Crash derivation (same in Rust and TypeScript):
 
 The proof drawer shows the caller seed, VRF bytes, SHA-256, crash point, and derivation after every round. Instant Play labels that drawer **Demo VRF — Instant Play** because the live lobby uses a locally generated 32-byte draw with the same formula. An on-chain round labels the drawer **On-chain MagicBlock VRF — Solana Devnet**.
 
-Lobby seats are capped at 32 human players. A seat resumes only when the caller presents that seat's signed HttpOnly session cookie. A join without a valid cookie always creates a new seat and a new signed cookie. A stale cookie never attaches to another player's seat. Idle sessions drop after 90 seconds. The Trench Bots toggle is a local view filter and does not change the shared lobby. The live feed hides the crash point, crash time, and VRF proof until the round crashes, and caps concurrent connections globally.
+Each browser gets a signed HttpOnly client cookie. New-seat rate limits, the one-seat budget, action limits, and live-feed limits are counted per client cookie, so one visitor cannot exhaust another visitor's budget. A seat resumes when the caller presents that seat's signed session cookie, or when the same client cookie already owns that seat. A stale cookie never attaches to another player's seat. Idle sessions drop after 90 seconds, and cleanup removes the seat from the player map, the session map, and the client seat index. The Trench Bots toggle is a local view filter and does not change the shared lobby. The live feed hides the crash point, crash time, and VRF proof until the round crashes.
 
-`initialize` accepts only the program upgrade authority. Round delegation, commit, and undelegation require the config authority. `refund_escrow` returns unjoined deposits, excess escrow, and stakes stuck in a stalled round.
+Chart multipliers stop at the 10,000.00x cap in both the TypeScript engine and the Anchor program, using checked math so a long flight cannot overflow or truncate.
+
+`initialize` accepts only the program upgrade authority. Round delegation, commit, and undelegation require the config authority. `refund_escrow` returns unjoined deposits, excess escrow, and stakes stuck in a stalled round, and only from that round's reserve.
 
 ### 2x BOOST
 
@@ -71,7 +75,7 @@ While riding, a player can toggle boost:
 | `Round` | `["round", round_id]` | Status, VRF bytes, crash point |
 | `PlayerBet` | `["bet", round, player]` | Stake, boost, cash-out, payout |
 
-Instructions: `initialize`, `open_round`, `request_randomness`, `callback_crash`, `prepare_bet`, `deposit`, `join_round`, `toggle_boost`, `start_flight`, `cash_out`, `crash_round`, `settle_payout`, `refund_escrow`, `delegate_round`, `delegate_bet`, `commit_round`, `undelegate_round`, `commit_bet`, `undelegate_bet`.
+Instructions: `initialize`, `open_round`, `request_randomness`, `callback_crash`, `prepare_bet`, `deposit`, `join_round`, `toggle_boost`, `start_flight`, `cash_out`, `crash_round`, `close_round_pot`, `settle_payout`, `finalize_round`, `refund_escrow`, `delegate_round`, `delegate_bet`, `commit_round`, `undelegate_round`, `commit_bet`, `undelegate_bet`.
 
 Program id: `7eBPkKSGuG5zrUA4PpHkHbpopKGzD7Lhbg4yq6yjA9te`
 
