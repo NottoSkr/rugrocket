@@ -63,6 +63,8 @@ export function GameCanvas({
     let flash = 0;
     let shock = 0;
     let ambientSeed = 1;
+    let clockOffset = 0;
+    let clockReady = false;
 
     const resize = () => {
       const parent = canvas.parentElement;
@@ -84,7 +86,12 @@ export function GameCanvas({
       const active = themeRef.current;
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
-      drawFrame(ctx, w, h, t, snap, selfRef.current, active, {
+      if (snap?.serverTime) {
+        const sample = snap.serverTime - Date.now();
+        clockOffset = clockReady ? clockOffset * 0.82 + sample * 0.18 : sample;
+        clockReady = true;
+      }
+      drawFrame(ctx, w, h, t, snap, selfRef.current, active, clockOffset, {
         particles,
         chutes,
         seen,
@@ -139,6 +146,7 @@ function drawFrame(
   snap: GameSnapshot | null,
   selfId: string | null,
   theme: GameTheme,
+  clockOffset: number,
   fx: {
     particles: Particle[];
     chutes: Chute[];
@@ -164,16 +172,13 @@ function drawFrame(
   const heat = boosted ? Math.min(1, ((self ? personalFromSnap(snap!, selfId) : 1) - 1) / 4) : 0;
 
   ctx.save();
-  if (boosted) {
-    const shake = 1.2 + heat * 3.4;
-    ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
-  }
+  const now = Date.now() + clockOffset;
 
   const previewElapsed =
     snap?.phase === "flying" && snap.flightStartedAt
-      ? Date.now() - snap.flightStartedAt
+      ? now - snap.flightStartedAt
       : snap?.phase === "crashed" && snap.flightStartedAt
-        ? Math.max(0, (snap.serverTime || Date.now()) - snap.flightStartedAt)
+        ? Math.max(0, (snap.serverTime || now) - snap.flightStartedAt)
         : 0;
   const previewMult =
     !snap || snap.phase === "betting" ? 1 : snap.phase === "crashed" ? (snap.crashPoint ?? snap.multiplier) : chartMultiplier(previewElapsed);
@@ -202,9 +207,9 @@ function drawFrame(
 
   const elapsed =
     snap.phase === "flying" && snap.flightStartedAt
-      ? Date.now() - snap.flightStartedAt
+      ? now - snap.flightStartedAt
       : snap.phase === "crashed" && snap.flightStartedAt
-        ? Math.max(0, (snap.serverTime || Date.now()) - snap.flightStartedAt)
+        ? Math.max(0, (snap.serverTime || now) - snap.flightStartedAt)
         : 0;
   const liveMult =
     snap.phase === "betting"
@@ -216,10 +221,6 @@ function drawFrame(
   const pose = flightPose(w, h, elapsed, snap.phase, t, heat);
   const shaking = Boolean(snap.shakeout && snap.phase === "flying");
   drawFlightCurve(ctx, w, h, elapsed, snap.phase, t, theme, shaking);
-  if (shaking) {
-    pose.y += 18 + Math.sin(t / 28) * 6;
-    pose.angle += 0.22;
-  }
   const here = { x: pose.x, y: pose.y };
   const angle = pose.angle;
 
@@ -277,20 +278,8 @@ function drawFrame(
       vignette.addColorStop(1, "rgba(180, 12, 36, 0.42)");
       ctx.fillStyle = vignette;
       ctx.fillRect(0, 0, w, h);
-      ctx.fillStyle = "rgba(255, 59, 92, 0.16)";
+      ctx.fillStyle = "rgba(255, 59, 92, 0.08)";
       ctx.fillRect(0, 0, w, h);
-      if (Math.floor(t / 80) !== Math.floor((t - 16) / 80)) for (let i = 0; i < 3; i++) {
-        fx.particles.push({
-          x: here.x,
-          y: here.y + 8,
-          vx: (Math.random() - 0.5) * 2.4,
-          vy: 0.6 + Math.random() * 1.8,
-          life: 0.7,
-          size: 1.4 + Math.random() * 1.6,
-          color: i % 2 ? "#ff8a3c" : "#ff3b5c",
-          kind: "spark",
-        });
-      }
     }
   }
 
@@ -547,7 +536,7 @@ function drawFlightCurve(
     const mult = chartMultiplier(sample);
     const x = w * 0.08 + (1 - age / windowMs) * w * 0.78;
     const climb = Math.min(1, Math.log(Math.max(1, mult)) / Math.log(8));
-    const dip = shaking && i < 8 ? (8 - i) * 4.2 : 0;
+    const dip = shaking && i < 4 ? (4 - i) * 0.6 : 0;
     const y = h * 0.78 - climb * h * 0.42 + dip;
     if (i === steps) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);

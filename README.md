@@ -17,7 +17,7 @@ Open [http://127.0.0.1:3000](http://127.0.0.1:3000).
 - Live trench bots bet, boost, eject, and get rugged so a solo judge still sees a full lobby. Toggle bots from the lobby panel.
 - Phantom / Solflare connect on **Solana Devnet**. The HUD talks to MagicBlock ER `https://devnet.magicblock.app` and Magic Router `https://devnet-router.magicblock.app`.
 
-Round loop: 5s post-crash cooldown, 10s **PREPARE FOR NEXT ROUND** betting window, shared flight, crash, then the next candle. A player's last-round result card stays open until they close it. The card leads with the win or loss and net P&L. Fairness proof stays behind a small **Provably Fair · Verify** control.
+Round loop: 5s post-crash cooldown, 6s **PREPARE FOR NEXT ROUND** betting window, shared flight, crash, then the next candle. A player's last-round result card stays open until they close it or the next round begins. The card leads with the win or loss and net P&L. Fairness proof stays behind a small **Provably Fair · Verify** control.
 
 The lobby holds up to **100** riders, and the server holds at most **400** seated players across every room. The round pot is every live bet plus any rollover jackpot. Survivors split **98%** of that pot by locked weight (`bet × cash-out multiplier`, including **2x BOOST**). Payouts use floor math so the round never pays more than its own distributable pot. If nobody cashes out, the entire pot rolls into the next round and the HUD shows a jackpot flight banner. Mid-flight, a cash-out locks the multiplier and shows a live estimated payout; the result card shows the settled payout, share of the pot, and net P&L.
 

@@ -17,18 +17,17 @@ export function flightPose(
   const launchX = w * 0.18;
   const launchY = h * 0.72;
   if (phase === "betting" || elapsedMs <= 0) {
-    return { x: launchX, y: launchY + Math.sin(t / 420) * 1.4, angle: -0.38 };
+    return { x: launchX, y: launchY + Math.sin(t / 640) * 0.6, angle: -0.38 };
   }
   const easeT = Math.min(1, elapsedMs / 1500);
   const ease = 1 - (1 - easeT) ** 3;
   const sweetX = w * 0.65;
   const sweetY = h * 0.38;
-  const bob = Math.sin(t / 170) * (1.8 + heat * 2.6);
-  const vibe = heat > 0.35 ? Math.sin(t / 26) * heat * 1.1 : 0;
+  const bob = Math.sin(t / 280) * 0.7;
   return {
-    x: launchX + (sweetX - launchX) * ease + vibe,
+    x: launchX + (sweetX - launchX) * ease,
     y: launchY + (sweetY - launchY) * ease + bob,
-    angle: -0.58 + ease * 0.3 + Math.sin(t / 240) * 0.025,
+    angle: -0.58 + ease * 0.3,
   };
 }
 

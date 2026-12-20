@@ -50,8 +50,37 @@ export function RugRocketApp() {
   const cashSentAt = useRef(0);
   const cashRequested = useRef(false);
   const joinInFlight = useRef<Promise<string> | null>(null);
+  const betInFlight = useRef(false);
   const roomRef = useRef(roomId);
+  const seenRound = useRef<number | null>(null);
   roomRef.current = roomId;
+
+  function acceptSnapshot(next: GameSnapshot | null | undefined) {
+    if (!next?.roomId) return;
+    setSnapshot((prev) => {
+      if (prev && next.serverTime < prev.serverTime) return prev;
+      if (!next.you && prev?.you) {
+        const carried = next.players.find((player) => player.id === prev.you?.id) ?? null;
+        return { ...next, you: carried };
+      }
+      return next;
+    });
+    if (next.you?.id) setPlayerId(next.you.id);
+  }
+
+  function applyActionPayload(json: {
+    wallet?: PlayerWallet | null;
+    snapshot?: GameSnapshot;
+    you?: GameSnapshot["you"];
+  }) {
+    if (json.wallet) {
+      setWallet(json.wallet);
+      if (json.wallet.id) setPlayerId(json.wallet.id);
+    }
+    if (json.you?.id) setPlayerId(json.you.id);
+    if (json.snapshot) acceptSnapshot(json.snapshot);
+  }
+
   const join = useCallback((mode: "demo" | "wallet", handle: string, room = roomRef.current) => {
     const previous = joinInFlight.current;
     const run = (async () => {
@@ -64,10 +93,9 @@ export function RugRocketApp() {
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Join failed");
-      const id = json.wallet?.id as string | undefined;
+      const id = (json.you?.id || json.wallet?.id) as string | undefined;
       if (!id) throw new Error("Join failed");
-      setWallet(json.wallet);
-      acceptSnapshot(json.snapshot);
+      applyActionPayload(json);
       setPlayerId(id);
       return id;
     })();
@@ -116,24 +144,48 @@ export function RugRocketApp() {
   useEffect(() => {
     if (!clientReady) return;
     let closed = false;
-    const source = new EventSource(`/api/stream?room=${encodeURIComponent(roomId)}`);
-    source.onmessage = (event) => {
-      if (closed) return;
-      acceptSnapshot(JSON.parse(event.data) as GameSnapshot);
-    };
-    source.onerror = () => {
+    let source: EventSource | null = null;
+    let lastMessageAt = Date.now();
+
+    const pullState = () => {
       fetch(`/api/state?room=${encodeURIComponent(roomId)}`, { credentials: "same-origin" })
         .then((r) => r.json())
         .then((snap) => {
-          if (!closed) acceptSnapshot(snap);
+          if (!closed) acceptSnapshot(snap as GameSnapshot);
         })
         .catch(() => undefined);
     };
+
+    const connect = () => {
+      source?.close();
+      source = new EventSource(`/api/stream?room=${encodeURIComponent(roomId)}`);
+      source.onmessage = (event) => {
+        if (closed) return;
+        lastMessageAt = Date.now();
+        acceptSnapshot(JSON.parse(event.data) as GameSnapshot);
+      };
+      source.onerror = () => {
+        pullState();
+      };
+    };
+
+    connect();
+    const watch = window.setInterval(() => {
+      if (closed) return;
+      if (Date.now() - lastMessageAt < 1_200) return;
+      pullState();
+      if (Date.now() - lastMessageAt > 3_500) {
+        lastMessageAt = Date.now();
+        connect();
+      }
+    }, 800);
+
     return () => {
       closed = true;
-      source.close();
+      window.clearInterval(watch);
+      source?.close();
     };
-  }, [clientReady, roomId]);
+  }, [clientReady, roomId, playerId]);
 
   useEffect(() => {
     const load = () => {
@@ -197,7 +249,7 @@ export function RugRocketApp() {
       })
         .then((r) => r.json())
         .then((json) => {
-          if (json.wallet) setWallet(json.wallet);
+          if (json.wallet) applyActionPayload(json);
           else join("demo", "you").catch(() => undefined);
         })
         .catch(() => undefined);
@@ -207,17 +259,17 @@ export function RugRocketApp() {
     return () => window.clearInterval(id);
   }, [playerId, roomId, snapshot?.roundId, snapshot?.phase]);
 
-  const me = useMemo(
-    () => snapshot?.players.find((p) => p.id === playerId) ?? null,
-    [snapshot, playerId],
-  );
+  const me = useMemo(() => {
+    if (snapshot?.you) return snapshot.you;
+    return snapshot?.players.find((p) => p.id === playerId) ?? null;
+  }, [snapshot, playerId]);
 
   const ridingBoost = Boolean(me?.boost && me.status === "riding");
   const personal =
     me?.status === "cashed" && me.cashoutAt
       ? me.cashoutAt
       : snapshot
-        ? livePersonal(snapshot, playerId)
+        ? livePersonal(snapshot, me?.id ?? playerId)
         : 1;
   const heat = heatPercent(personal, ridingBoost);
   const countdown = snapshot?.phase === "betting" || snapshot?.phase === "crashed" ? snapshot.countdownMs : 0;
@@ -226,19 +278,34 @@ export function RugRocketApp() {
     lastResult?.outcome === "blown" && snapshot != null && lastResult.roundId === snapshot.roundId;
   const resultReady =
     Boolean(lastResult) &&
-    (overheatedNow ||
-      snapshot?.phase === "crashed" ||
-      (lastResult != null && snapshot != null && lastResult.roundId !== snapshot.roundId));
+    snapshot != null &&
+    lastResult != null &&
+    lastResult.roundId === snapshot.roundId &&
+    (overheatedNow || snapshot.phase === "crashed");
   const showResult = Boolean(resultReady && lastResult && dismissedResultRound !== lastResult.roundId);
+  const seatedThisRound = me?.status === "betting" || me?.status === "riding";
+  const canBet = snapshot?.phase === "betting" && !seatedThisRound;
+  const canRide = Boolean(snapshot?.phase === "flying" && me?.status === "riding");
 
-  function acceptSnapshot(next: GameSnapshot | null | undefined) {
-    if (!next?.roomId) return;
-    setSnapshot((prev) => (!prev || next.serverTime >= prev.serverTime ? next : prev));
+  async function reconcileSeat() {
+    const res = await fetch("/api/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ type: "wallet", room: roomId }),
+    });
+    const json = await res.json();
+    if (json.wallet) applyActionPayload(json);
+    else await join("demo", "you");
+    return json;
   }
 
   async function act(type: string, extra: Record<string, unknown> = {}) {
     if (type === "boost" && cashRequested.current) return;
+    if (type === "bet" && betInFlight.current) return;
+    if (type === "bet") betInFlight.current = true;
     setError(null);
+    if (type === "bet" && lastResult) setDismissedResultRound(lastResult.roundId);
     const send = () =>
       fetch("/api/action", {
         method: "POST",
@@ -255,15 +322,27 @@ export function RugRocketApp() {
         res = await send();
         json = await res.json();
       }
+      const alreadySeated =
+        res.status === 409 ||
+        /already (placed a bet|in this round)/i.test(String(json.error || ""));
       if (!res.ok) {
+        applyActionPayload(json);
+        if (alreadySeated) {
+          await reconcileSeat().catch(() => undefined);
+          setError(null);
+          return;
+        }
         if (type === "boost" && cashRequested.current) return;
         setError(json.error || "Action failed");
+        await reconcileSeat().catch(() => undefined);
         return;
       }
-      if (json.wallet) setWallet(json.wallet);
-      if (json.snapshot) acceptSnapshot(json.snapshot);
+      applyActionPayload(json);
     } catch (error) {
       setError(error instanceof Error ? error.message : "Action failed");
+      await reconcileSeat().catch(() => undefined);
+    } finally {
+      if (type === "bet") betInFlight.current = false;
     }
   }
 
@@ -278,9 +357,13 @@ export function RugRocketApp() {
       : snapshot;
   const riders = visibleSnapshot?.players.filter((p) => p.status !== "idle") ?? [];
   const flying = snapshot?.phase === "flying";
-  const canBet = snapshot?.phase === "betting" && me?.status !== "betting";
-  const canRide = Boolean(playerId && me?.status === "riding");
   const maxBet = wallet ? wallet.balance.toFixed(2) : "0.00";
+  const nextRoundLabel =
+    snapshot?.phase === "crashed"
+      ? `Spectating — next round in ${(countdown / 1000).toFixed(1)}s`
+      : snapshot?.phase === "betting"
+        ? `Spectating — launch in ${(countdown / 1000).toFixed(1)}s`
+        : "Spectating — next round after this flight";
   const jackpot = (snapshot?.carryoverJackpot ?? 0) > 0;
 
   function pulseHold(level: number) {
@@ -360,8 +443,21 @@ export function RugRocketApp() {
   }
 
   useEffect(() => {
-    if (snapshot?.phase === "betting") cashRequested.current = false;
-  }, [snapshot?.phase, snapshot?.roundId]);
+    if (snapshot?.roundId == null) return;
+    if (seenRound.current != null && seenRound.current !== snapshot.roundId) {
+      setError(null);
+      setDismissedResultRound(null);
+      cashRequested.current = false;
+      betInFlight.current = false;
+      holdArmed.current = false;
+      setHolding(false);
+    }
+    seenRound.current = snapshot.roundId;
+    if (snapshot.phase === "betting") cashRequested.current = false;
+    if (snapshot.phase === "flying" && me?.status === "riding" && lastResult) {
+      setDismissedResultRound(lastResult.roundId);
+    }
+  }, [snapshot?.phase, snapshot?.roundId, me?.status, lastResult?.roundId]);
 
   useEffect(() => {
     if (!holding || !holdToFly) return;
@@ -378,7 +474,7 @@ export function RugRocketApp() {
         ["--theme-alt" as string]: theme.accentAlt,
       }}
     >
-      <header className="shrink-0 border-b border-white/[0.08] bg-[#080B12]/80 px-3 py-2 backdrop-blur-xl sm:px-4">
+      <header className="h-[92px] shrink-0 overflow-hidden border-b border-white/[0.08] bg-[#080B12]/80 px-3 py-2 backdrop-blur-xl sm:h-[100px] sm:px-4">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
             <div className="truncate text-[10px] font-semibold tracking-[0.18em]" style={{ color: theme.accent }}>
@@ -466,9 +562,9 @@ export function RugRocketApp() {
 
       <main className="mx-auto flex min-h-0 w-full max-w-7xl flex-1 flex-col gap-2 px-2 pb-2 pt-2 lg:grid lg:grid-cols-[minmax(0,1fr)_340px] lg:gap-3 lg:px-4 lg:pb-4">
         <section className="glass-panel flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px]">
-          <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-2 text-[11px] font-semibold text-white/55">
-            <span className="tabular">Round {snapshot?.roundId ?? "—"}</span>
-            <span className="truncate text-white/70">
+          <div className="flex h-9 shrink-0 items-center justify-between gap-2 px-3 text-[11px] font-semibold text-white/55">
+            <span className="tabular w-[72px] shrink-0">Round {snapshot?.roundId ?? "—"}</span>
+            <span className="min-w-0 flex-1 truncate text-center text-white/70">
               {!snapshot
                 ? "Syncing lobby"
                 : snapshot.phase === "betting"
@@ -477,12 +573,12 @@ export function RugRocketApp() {
                     ? "Live flight"
                     : `${theme.crashHeadline} · ${(countdown / 1000).toFixed(1)}s`}
             </span>
-            <span className="tabular text-white/40">
+            <span className="tabular w-[72px] shrink-0 text-right text-white/40">
               {snapshot?.riderCount ?? 0} riding
             </span>
           </div>
           <div className="relative min-h-0 flex-1">
-            <GameCanvas snapshot={visibleSnapshot} selfId={playerId} theme={theme} />
+            <GameCanvas snapshot={visibleSnapshot} selfId={me?.id ?? playerId} theme={theme} />
             {snapshot?.topWhale && (
               <div className="pointer-events-none absolute right-2 top-11 z-10">
                 <div className="rounded-full border border-white/10 bg-black/45 px-2 py-0.5 text-[10px] font-semibold text-white/80 backdrop-blur-md">
@@ -492,7 +588,7 @@ export function RugRocketApp() {
             )}
             {snapshot?.shakeout && snapshot.phase === "flying" && (
               <div className="pointer-events-none absolute inset-x-0 top-2 z-10 flex justify-center">
-                <div className="shakeout-flash rounded-full border border-[#FF3B5C]/60 bg-[#2a0710]/75 px-3 py-1 text-[11px] font-bold tracking-[0.16em] text-[#FF8A9A] shadow-[0_0_24px_rgba(255,59,92,0.35)]">
+                <div className="rounded-full border border-[#FF3B5C]/60 bg-[#2a0710]/75 px-3 py-1 text-[11px] font-bold tracking-[0.16em] text-[#FF8A9A] shadow-[0_0_24px_rgba(255,59,92,0.35)]">
                   SHAKEOUT!
                 </div>
               </div>
@@ -534,18 +630,18 @@ export function RugRocketApp() {
               </div>
             )}
           </div>
-          <div className="shrink-0">
+          <div className="h-9 shrink-0">
             <HistoryStrip snapshot={snapshot} />
           </div>
         </section>
 
         <aside className="flex shrink-0 flex-col gap-2 lg:min-h-0">
-          <div className="glass-panel rounded-[22px] p-2.5 lg:p-4">
+          <div className="glass-panel flex h-[252px] shrink-0 flex-col overflow-hidden rounded-[22px] p-2.5 lg:h-auto lg:min-h-[252px] lg:p-4">
             <div className="flex items-center justify-between gap-2">
               <div className="text-[11px] font-semibold text-white/55">
                 {ridingBoost ? "Boost live" : flying ? "Riding" : "Ready"}
                 <span className="mx-1.5 text-white/25">·</span>
-                <span className="tabular text-white/80">Chart {formatMult(snapshot?.multiplier ?? 1)}</span>
+                <span className="tabular inline-block w-[84px] text-white/80">Chart {formatMult(snapshot?.multiplier ?? 1)}</span>
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -579,41 +675,48 @@ export function RugRocketApp() {
               />
             </div>
 
-            {!flying && (
-              <>
-                <div className="mt-2 flex items-center rounded-2xl border border-white/[0.08] bg-black/25 px-3 py-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]">
-                  <span className="mr-2 text-[11px] font-semibold text-white/40">Bet</span>
-                  <input
-                    value={bet}
-                    onChange={(e) => setBet(e.target.value)}
-                    inputMode="decimal"
-                    className="tabular w-full bg-transparent text-base font-semibold outline-none"
-                  />
-                  <span className="text-[11px] font-semibold text-white/40">SOL</span>
+            <div className="mt-2 h-[84px] shrink-0">
+              {flying ? (
+                <div className="flex h-full items-center justify-between rounded-2xl border border-white/[0.08] bg-black/25 px-3 text-[12px] font-semibold text-white/70">
+                  <span>Stake</span>
+                  <span className="tabular">{(me?.bet ?? 0).toFixed(2)} SOL</span>
                 </div>
-                <div className="mt-2 grid grid-cols-4 gap-1.5">
-                  {QUICK_BETS.map((value) => (
+              ) : (
+                <>
+                  <div className="flex h-10 items-center rounded-2xl border border-white/[0.08] bg-black/25 px-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]">
+                    <span className="mr-2 text-[11px] font-semibold text-white/40">Bet</span>
+                    <input
+                      value={bet}
+                      onChange={(e) => setBet(e.target.value)}
+                      inputMode="decimal"
+                      className="tabular w-full bg-transparent text-base font-semibold outline-none"
+                    />
+                    <span className="text-[11px] font-semibold text-white/40">SOL</span>
+                  </div>
+                  <div className="mt-2 grid h-9 grid-cols-4 gap-1.5">
+                    {QUICK_BETS.map((value) => (
+                      <button
+                        key={value}
+                        type="button"
+                        data-active={bet === value}
+                        onClick={() => setBet(value)}
+                        className="chip tabular text-[12px] font-semibold"
+                      >
+                        {value}
+                      </button>
+                    ))}
                     <button
-                      key={value}
                       type="button"
-                      data-active={bet === value}
-                      onClick={() => setBet(value)}
-                      className="chip tabular py-2 text-[12px] font-semibold"
+                      data-active={bet === maxBet}
+                      onClick={() => setBet(maxBet)}
+                      className="chip text-[12px] font-semibold"
                     >
-                      {value}
+                      Max
                     </button>
-                  ))}
-                  <button
-                    type="button"
-                    data-active={bet === maxBet}
-                    onClick={() => setBet(maxBet)}
-                    className="chip py-2 text-[12px] font-semibold"
-                  >
-                    Max
-                  </button>
-                </div>
-              </>
-            )}
+                  </div>
+                </>
+              )}
+            </div>
 
             {connected && wallet?.mode !== "wallet" && (
               <button
@@ -624,85 +727,109 @@ export function RugRocketApp() {
               </button>
             )}
 
-            {flying ? (
-              <>
-              <div className="mt-2 flex items-center justify-between rounded-2xl border border-white/[0.08] bg-black/25 px-3 py-2 text-[12px] font-semibold text-white/70">
-                <span>Stake</span>
-                <span className="tabular">{(me?.bet ?? 0).toFixed(2)} SOL</span>
-              </div>
-              <div className="mt-2 grid grid-cols-[1fr_108px] gap-2">
-                <button
-                  disabled={!canRide}
-                  onClick={(event) => {
-                    if (!holdToFly && event.detail === 0) requestCashout();
-                  }}
-                  onPointerDown={(event) => {
-                    if (!canRide) return;
-                    if (!holdToFly) {
-                      requestCashout();
-                      return;
-                    }
-                    event.preventDefault();
-                    event.currentTarget.setPointerCapture(event.pointerId);
-                    holdArmed.current = true;
-                    setHolding(true);
-                    pulseHold(heat);
-                  }}
-                  onPointerUp={() => releaseHold(canRide)}
-                  onPointerCancel={() => releaseHold(canRide)}
-                  onLostPointerCapture={() => releaseHold(canRide)}
-                  className={`btn-cta btn-cash touch-manipulation py-3 text-[13px] sm:text-[15px] ${holdToFly ? "touch-none select-none" : ""}`}
-                >
-                  {holdToFly ? (
-                    <span className="flex flex-col items-center leading-tight">
-                      <span>HOLD TO FLY</span>
-                      <span className="text-[10px] font-semibold tracking-[0.08em] opacity-80">
-                        RELEASE TO EJECT · {formatMult(personal)}
+            <div className="mt-2 h-[52px] shrink-0">
+              {flying && canRide ? (
+                <div className="grid h-full grid-cols-[1fr_108px] gap-2">
+                  <button
+                    type="button"
+                    data-action="cashout"
+                    disabled={!canRide}
+                    onClick={(event) => {
+                      if (!holdToFly && event.detail === 0) requestCashout();
+                    }}
+                    onPointerDown={(event) => {
+                      if (!canRide) return;
+                      if (!holdToFly) {
+                        requestCashout();
+                        return;
+                      }
+                      event.preventDefault();
+                      event.currentTarget.setPointerCapture(event.pointerId);
+                      holdArmed.current = true;
+                      setHolding(true);
+                      pulseHold(heat);
+                    }}
+                    onPointerUp={() => releaseHold(canRide)}
+                    onPointerCancel={() => releaseHold(canRide)}
+                    onLostPointerCapture={() => releaseHold(canRide)}
+                    className={`btn-cta btn-cash h-full touch-manipulation text-[13px] sm:text-[15px] ${holdToFly ? "touch-none select-none" : ""}`}
+                  >
+                    {holdToFly ? (
+                      <span className="flex flex-col items-center leading-tight">
+                        <span>HOLD TO FLY</span>
+                        <span className="text-[10px] font-semibold tracking-[0.08em] opacity-80">
+                          RELEASE TO EJECT · {formatMult(personal)}
+                        </span>
                       </span>
-                    </span>
-                  ) : (
-                    <>
-                      Cash out
-                      <span className="tabular ml-1.5 text-[13px] font-semibold opacity-80">
-                        {formatMult(personal)}
-                      </span>
-                    </>
-                  )}
-                </button>
+                    ) : (
+                      <>
+                        Cash out
+                        <span className="tabular ml-1.5 inline-block w-[52px] text-[13px] font-semibold opacity-80">
+                          {formatMult(personal)}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    data-action="boost"
+                    disabled={!canRide}
+                    data-armed={ridingBoost}
+                    onClick={() => act("boost")}
+                    className="btn-boost flex h-full touch-manipulation flex-col items-center justify-center gap-0.5 text-[12px] font-bold"
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        ridingBoost ? "bg-[#1a1204] shadow-[0_0_8px_#1a1204]" : "bg-[#FFB020]/70"
+                      }`}
+                    />
+                    {ridingBoost ? "Boost on" : "2x Boost"}
+                  </button>
+                </div>
+              ) : flying || snapshot?.phase === "crashed" ? (
                 <button
-                  disabled={!canRide}
-                  data-armed={ridingBoost}
-                  onClick={() => act("boost")}
-                  className="btn-boost flex touch-manipulation flex-col items-center justify-center gap-0.5 py-2 text-[12px] font-bold"
+                  type="button"
+                  data-action="spectate"
+                  disabled
+                  className="btn-cta h-full w-full text-[12px] font-semibold"
                 >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      ridingBoost ? "bg-[#1a1204] shadow-[0_0_8px_#1a1204]" : "bg-[#FFB020]/70"
-                    }`}
-                  />
-                  {ridingBoost ? "Boost on" : "2x Boost"}
+                  {me?.status === "cashed"
+                    ? `Locked ${me.cashoutAt?.toFixed(2) ?? ""}x`
+                    : me?.status === "blown" || me?.status === "rugged"
+                      ? me.label || "Round over"
+                      : nextRoundLabel}
                 </button>
-              </div>
-              </>
-            ) : (
-              <button
-                disabled={!canBet}
-                onClick={() => act("bet", { amount: Number(bet) })}
-                className="btn-cta btn-bet mt-2 w-full py-3 text-[15px]"
-              >
-                Place bet
-                <span className="tabular ml-1.5 text-[13px] font-semibold opacity-80">{bet} SOL</span>
-              </button>
-            )}
+              ) : seatedThisRound ? (
+                <button
+                  type="button"
+                  data-action="locked"
+                  disabled
+                  className="btn-cta btn-bet h-full w-full text-[13px]"
+                >
+                  Bet locked — waiting for launch
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-action="bet"
+                  disabled={!canBet}
+                  onClick={() => act("bet", { amount: Number(bet) })}
+                  className="btn-cta btn-bet h-full w-full text-[15px]"
+                >
+                  Place bet
+                  <span className="tabular ml-1.5 text-[13px] font-semibold opacity-80">{bet} SOL</span>
+                </button>
+              )}
+            </div>
 
-            {error && <p className="mt-2 text-xs font-medium text-[#FF8A9A]">{error}</p>}
-            {me?.label && snapshot?.phase === "flying" && (
-              <p className="mt-2 text-xs font-medium text-[#7dffc8]">
-                {me.cashoutAt
+            <p className="mt-2 h-4 shrink-0 truncate text-xs font-medium text-[#FF8A9A]">{error ?? ""}</p>
+            <p className="h-4 shrink-0 truncate text-xs font-medium text-[#7dffc8]">
+              {me?.label && snapshot?.phase === "flying"
+                ? me.cashoutAt
                   ? `Locked ${me.cashoutAt.toFixed(2)}x · ${me.label} · est ${me.payout.toFixed(2)} SOL`
-                  : me.label}
-              </p>
-            )}
+                  : me.label
+                : ""}
+            </p>
           </div>
 
           <div className="glass-panel hidden min-h-0 flex-1 flex-col overflow-hidden rounded-[22px] p-4 lg:flex">

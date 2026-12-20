@@ -7,6 +7,7 @@ import {
   playerIsLive,
 } from "@/lib/game/engine";
 import { PUBLIC_ROOM, normalizeRoomId } from "@/lib/game/rooms";
+import { withPlayer, withViewer } from "@/lib/game/view";
 import {
   MAX_COOKIELESS_SEATS,
   MAX_SEATS_PER_CLIENT,
@@ -105,8 +106,9 @@ export async function POST(request: Request) {
         const moved = movePlayerToRoom(existingId, roomId) ?? engine;
         const mode = body.mode === "wallet" ? "wallet" : "demo";
         const wallet = moved.ensurePlayer(existingId, publicHandle(mode, body.handle, existingId), mode);
+        const snapshot = withPlayer(moved.snapshot(), existingId);
         return jsonWithCookies(
-          { ok: true, wallet, snapshot: moved.snapshot() },
+          { ok: true, wallet, snapshot, you: snapshot.you },
           200,
           [client.setCookie],
         );
@@ -122,8 +124,9 @@ export async function POST(request: Request) {
           const wallet = moved.ensurePlayer(resumeId, publicHandle(mode, body.handle, resumeId), mode);
           const token = createSession(resumeId, seatKey);
           if (peerKey) bindClientSeat(peerKey, resumeId);
+          const snapshot = withPlayer(moved.snapshot(), resumeId);
           return jsonWithCookies(
-            { ok: true, wallet, snapshot: moved.snapshot() },
+            { ok: true, wallet, snapshot, you: snapshot.you },
             200,
             [client.setCookie, sessionCookie(token, requestIsSecure(request))],
           );
@@ -149,8 +152,9 @@ export async function POST(request: Request) {
       const wallet = engine.ensurePlayer(playerId, publicHandle(mode, body.handle, playerId), mode);
       const token = createSession(playerId, seatKey);
       if (peerKey) bindClientSeat(peerKey, playerId);
+      const snapshot = withPlayer(engine.snapshot(), playerId);
       return jsonWithCookies(
-        { ok: true, wallet, snapshot: engine.snapshot() },
+        { ok: true, wallet, snapshot, you: snapshot.you },
         200,
         [client.setCookie, sessionCookie(token, requestIsSecure(request))],
       );
@@ -161,7 +165,7 @@ export async function POST(request: Request) {
     if (!playerId || !seated || seated.roomId !== engine.roomId) {
       if (body.type === "wallet") {
         return jsonWithCookies(
-          { ok: true, wallet: null, snapshot: engine.snapshot() },
+          { ok: true, wallet: null, snapshot: withViewer(engine.snapshot(), request), you: null },
           200,
           [client.setCookie],
         );
@@ -171,22 +175,43 @@ export async function POST(request: Request) {
     seated.touch(playerId);
 
     if (body.type === "bet") {
-      const wallet = seated.placeBet(playerId, Number(body.amount));
-      return jsonWithCookies(
-        { ok: true, wallet, snapshot: engine.snapshot() },
-        200,
-        [client.setCookie],
-      );
+      try {
+        const wallet = seated.placeBet(playerId, Number(body.amount));
+        const snapshot = withViewer(seated.snapshot(), request);
+        return jsonWithCookies(
+          { ok: true, wallet, snapshot, you: snapshot.you },
+          200,
+          [client.setCookie],
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Action failed";
+        if (message === "Already in this round") {
+          const snapshot = withViewer(seated.snapshot(), request);
+          return jsonWithCookies(
+            {
+              error: message,
+              wallet: seated.wallet(playerId),
+              snapshot,
+              you: snapshot.you,
+            },
+            409,
+            [client.setCookie],
+          );
+        }
+        throw error;
+      }
     }
 
     if (body.type === "boost") {
       const result = seated.toggleBoost(playerId);
+      const snapshot = withViewer(seated.snapshot(), request);
       return jsonWithCookies(
         {
           ok: true,
           ...result,
           wallet: seated.wallet(playerId),
-          snapshot: seated.snapshot(),
+          snapshot,
+          you: snapshot.you,
         },
         200,
         [client.setCookie],
@@ -195,16 +220,18 @@ export async function POST(request: Request) {
 
     if (body.type === "cashout") {
       const wallet = seated.cashOut(playerId);
+      const snapshot = withViewer(seated.snapshot(), request);
       return jsonWithCookies(
-        { ok: true, wallet, snapshot: seated.snapshot() },
+        { ok: true, wallet, snapshot, you: snapshot.you },
         200,
         [client.setCookie],
       );
     }
 
     if (body.type === "wallet") {
+      const snapshot = withViewer(seated.snapshot(), request);
       return jsonWithCookies(
-        { ok: true, wallet: seated.wallet(playerId), snapshot: seated.snapshot() },
+        { ok: true, wallet: seated.wallet(playerId), snapshot, you: snapshot.you },
         200,
         [client.setCookie],
       );

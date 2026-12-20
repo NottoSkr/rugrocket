@@ -19,6 +19,17 @@ html,
 body {
   background: #080b12;
   color: #e8eef7;
+  overscroll-behavior: none;
+  touch-action: manipulation;
+}
+
+button,
+a,
+input,
+select,
+label {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .font-display {
@@ -156,16 +167,3 @@ body {
   background: rgba(255, 255, 255, 0.08) !important;
 }
 
-.shakeout-flash {
-  animation: shakeout-flicker 180ms steps(2, end) infinite;
-}
-
-@keyframes shakeout-flicker {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.35;
-  }
-}

@@ -29,7 +29,7 @@ import type {
   WhaleSeat,
 } from "./types";
 
-const BETTING_MS = 10_000;
+const BETTING_MS = 6_000;
 const CRASH_HOLD_MS = 5_000;
 const STARTING_BALANCE = 10;
 const MAX_PLAYERS = LOBBY_CAPACITY;
@@ -730,7 +730,7 @@ const roomCreateSweepKey = "__rugRocketRoomCreateSweepAt__";
 
 const roomsKey = "__rugRocketRooms__";
 const versionKey = "__rugRocketEngineVersion__";
-const ENGINE_VERSION = 9;
+const ENGINE_VERSION = 10;
 
 function roomMap(): Map<string, RoomRecord> {
   const g = globalThis as typeof globalThis & {

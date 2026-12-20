@@ -78,6 +78,7 @@ export interface GameSnapshot {
   shakeout: boolean;
   topWhale: WhaleSeat | null;
   whaleDump: WhaleDump | null;
+  you?: LobbyPlayer | null;
 }
 
 export interface PlayerWallet {

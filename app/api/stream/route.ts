@@ -7,6 +7,7 @@ import {
   requestClientKey,
   requestPeerKey,
 } from "@/lib/game/session";
+import { withViewer } from "@/lib/game/view";
 
 export const dynamic = "force-dynamic";
 
@@ -99,7 +100,7 @@ export async function GET(request: Request) {
       };
       unsubscribe = engine.subscribe((snap) => {
         try {
-          send(snap);
+          send(withViewer(snap, request));
         } catch {
           cleanup();
         }
