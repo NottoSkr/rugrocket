@@ -183,24 +183,29 @@ class GameEngine {
 
   snapshot(): GameSnapshot {
     const now = Date.now();
+    const crashed = this.round.phase === "crashed";
     const multiplier =
       this.round.phase === "flying"
         ? this.currentChart()
-        : this.round.phase === "crashed"
+        : crashed
           ? this.round.crashPoint
           : 1;
+    // Betting countdown is public. The flight deadline is the crash time, so it
+    // stays server-side until the crash event fires.
+    const bettingCountdown =
+      this.round.phase === "betting" ? Math.max(0, this.round.phaseEndsAt - now) : 0;
     return {
       serverTime: now,
       roundId: this.round.roundId,
       phase: this.round.phase,
-      phaseEndsAt: this.round.phaseEndsAt,
+      phaseEndsAt: this.round.phase === "flying" ? null : this.round.phaseEndsAt,
       flightStartedAt: this.round.flightStartedAt,
       multiplier,
-      crashPoint: this.round.phase === "crashed" ? this.round.crashPoint : null,
-      countdownMs: Math.max(0, this.round.phaseEndsAt - now),
+      crashPoint: crashed ? this.round.crashPoint : null,
+      countdownMs: crashed ? Math.max(0, this.round.phaseEndsAt - now) : bettingCountdown,
       players: [...this.players.values()].map((p) => this.publicPlayer(p)),
       history: this.history.slice(0, 16),
-      proof: this.proof,
+      proof: crashed ? this.proof : null,
       botsEnabled: this.botsEnabled,
       pot: [...this.players.values()].reduce((sum, p) => sum + (p.bet || 0), 0),
     };

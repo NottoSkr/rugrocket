@@ -25,8 +25,6 @@ export function RugRocketApp() {
   const [lastProof, setLastProof] = useState<VrfProof | null>(null);
   const openedProofRound = useRef<number | null>(null);
   const [er, setEr] = useState<{ ms: number | null; ok: boolean }>({ ms: null, ok: false });
-  const [now, setNow] = useState(Date.now());
-
   const join = useCallback(async (mode: "demo" | "wallet", handle: string) => {
     const res = await fetch("/api/action", {
       method: "POST",
@@ -39,11 +37,6 @@ export function RugRocketApp() {
     setWallet(json.wallet);
     setSnapshot(json.snapshot);
     setPlayerId(json.wallet?.id ?? null);
-  }, []);
-
-  useEffect(() => {
-    const id = window.setInterval(() => setNow(Date.now()), 50);
-    return () => window.clearInterval(id);
   }, []);
 
   useEffect(() => {
@@ -165,7 +158,7 @@ export function RugRocketApp() {
         ? livePersonal(snapshot, playerId)
         : 1;
   const heat = heatPercent(personal, ridingBoost);
-  const countdown = snapshot ? Math.max(0, snapshot.phaseEndsAt - now) : 0;
+  const countdown = snapshot?.phase === "betting" ? snapshot.countdownMs : 0;
 
   async function act(type: string, extra: Record<string, unknown> = {}) {
     if (!playerId) return;

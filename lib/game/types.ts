@@ -37,7 +37,7 @@ export interface GameSnapshot {
   serverTime: number;
   roundId: number;
   phase: Phase;
-  phaseEndsAt: number;
+  phaseEndsAt: number | null;
   flightStartedAt: number | null;
   multiplier: number;
   crashPoint: number | null;

@@ -1,11 +1,16 @@
 import { randomBytes } from "crypto";
 import { getEngine } from "@/lib/game/engine";
 import {
+  allowNewSession,
+  bindSeat,
+  clientIp,
   createSession,
   dropSessionsForPlayers,
   playerForSession,
   readSessionToken,
+  releaseSeatsForPlayers,
   requestIsSecure,
+  seatForIp,
   sessionCookie,
 } from "@/lib/game/session";
 
@@ -24,6 +29,8 @@ export async function POST(request: Request) {
 
     const removed = engine.pruneStale();
     dropSessionsForPlayers(removed);
+    releaseSeatsForPlayers(removed);
+    const ip = clientIp(request);
 
     if (body.type === "bots") {
       engine.setBots(Boolean(body.bots));
@@ -38,7 +45,26 @@ export async function POST(request: Request) {
           String(body.handle || "anon").slice(0, 18),
           body.mode === "wallet" ? "wallet" : "demo",
         );
+        bindSeat(ip, existingId);
         return Response.json({ ok: true, wallet, snapshot: engine.snapshot() });
+      }
+
+      const seatedId = seatForIp(ip);
+      if (seatedId && engine.hasPlayer(seatedId)) {
+        const wallet = engine.ensurePlayer(
+          seatedId,
+          String(body.handle || "anon").slice(0, 18),
+          body.mode === "wallet" ? "wallet" : "demo",
+        );
+        const token = createSession(seatedId);
+        return Response.json(
+          { ok: true, wallet, snapshot: engine.snapshot() },
+          { headers: { "Set-Cookie": sessionCookie(token, requestIsSecure(request)) } },
+        );
+      }
+
+      if (!allowNewSession(ip)) {
+        return Response.json({ error: "Too many new lobby sessions" }, { status: 429 });
       }
 
       const playerId = `p_${randomBytes(12).toString("hex")}`;
@@ -48,6 +74,7 @@ export async function POST(request: Request) {
         body.mode === "wallet" ? "wallet" : "demo",
       );
       const token = createSession(playerId);
+      bindSeat(ip, playerId);
       return Response.json(
         { ok: true, wallet, snapshot: engine.snapshot() },
         { headers: { "Set-Cookie": sessionCookie(token, requestIsSecure(request)) } },

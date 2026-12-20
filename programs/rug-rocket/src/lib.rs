@@ -72,6 +72,7 @@ pub mod rug_rocket {
         round.flight_started_at = 0;
         round.total_pot = 0;
         round.bump = ctx.bumps.round;
+        round.authority = config.authority;
         config.next_round_id = config.next_round_id.saturating_add(1);
         msg!("round {} opened", round.round_id);
         Ok(())
@@ -376,6 +377,11 @@ pub mod rug_rocket {
 
     /// Delegate the Round PDA to a MagicBlock ER validator.
     pub fn delegate_round(ctx: Context<DelegateRound>, round_id: u64) -> Result<()> {
+        require_keys_eq!(
+            ctx.accounts.authority.key(),
+            ctx.accounts.config.authority,
+            RugError::Unauthorized
+        );
         let round_id_bytes = round_id.to_le_bytes();
         let (expected, _) =
             Pubkey::find_program_address(&[ROUND_SEED, round_id_bytes.as_ref()], ctx.program_id);
@@ -410,6 +416,11 @@ pub mod rug_rocket {
 
     /// Commit delegated round state back to Solana without undelegating.
     pub fn commit_round(ctx: Context<CommitRound>) -> Result<()> {
+        require_keys_eq!(
+            ctx.accounts.authority.key(),
+            ctx.accounts.round.authority,
+            RugError::Unauthorized
+        );
         ctx.accounts.round.exit(&crate::ID)?;
         commit_accounts(
             &ctx.accounts.payer.to_account_info(),
@@ -423,6 +434,11 @@ pub mod rug_rocket {
 
     /// Commit and undelegate the round so base-layer settlement can run.
     pub fn undelegate_round(ctx: Context<CommitRound>) -> Result<()> {
+        require_keys_eq!(
+            ctx.accounts.authority.key(),
+            ctx.accounts.round.authority,
+            RugError::Unauthorized
+        );
         ctx.accounts.round.exit(&crate::ID)?;
         commit_and_undelegate_accounts(
             &ctx.accounts.payer.to_account_info(),
@@ -666,6 +682,9 @@ pub struct RefundEscrow<'info> {
 #[derive(Accounts)]
 pub struct DelegateRound<'info> {
     pub payer: Signer<'info>,
+    pub authority: Signer<'info>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump, has_one = authority)]
+    pub config: Account<'info, Config>,
     /// CHECK: Round PDA to delegate. Untyped so Anchor does not rewrite it after ownership moves.
     #[account(mut, del)]
     pub round: UncheckedAccount<'info>,
@@ -692,7 +711,13 @@ pub struct DelegateBet<'info> {
 pub struct CommitRound<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
-    #[account(mut, seeds = [ROUND_SEED, round.round_id.to_le_bytes().as_ref()], bump = round.bump)]
+    pub authority: Signer<'info>,
+    #[account(
+        mut,
+        seeds = [ROUND_SEED, round.round_id.to_le_bytes().as_ref()],
+        bump = round.bump,
+        has_one = authority
+    )]
     pub round: Account<'info, Round>,
 }
 
@@ -730,6 +755,7 @@ pub struct Round {
     pub betting_ends_at: i64,
     pub flight_started_at: i64,
     pub total_pot: u64,
+    pub authority: Pubkey,
     pub bump: u8,
 }
 

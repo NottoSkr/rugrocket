@@ -50,9 +50,9 @@ Crash derivation (same in Rust and TypeScript):
 
 The proof drawer shows the caller seed, VRF bytes, SHA-256, crash point, and derivation after every round. Instant Play labels that drawer **Demo VRF — Instant Play** because the live lobby uses a locally generated 32-byte draw with the same formula. An on-chain round labels the drawer **On-chain MagicBlock VRF — Solana Devnet**.
 
-Lobby seats are capped at 32 human players. Idle sessions drop after 90 seconds. Game actions use a server-issued HttpOnly session cookie rather than a caller-supplied player id.
+Lobby seats are capped at 32 human players, with one active seat per visitor and a per-IP limit on new sessions. Idle sessions drop after 90 seconds. Game actions use a server-issued HttpOnly session cookie rather than a caller-supplied player id. The live feed hides the crash point, crash time, and VRF proof until the round crashes, and caps concurrent connections globally and per IP.
 
-`initialize` accepts only the program upgrade authority. `refund_escrow` returns unjoined deposits, excess escrow, and stakes stuck in a stalled round.
+`initialize` accepts only the program upgrade authority. Round delegation, commit, and undelegation require the config authority. `refund_escrow` returns unjoined deposits, excess escrow, and stakes stuck in a stalled round.
 
 ### 2x BOOST
 
