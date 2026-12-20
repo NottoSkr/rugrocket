@@ -194,6 +194,7 @@ class GameEngine {
     let player = this.players.get(id);
     if (!player) {
       if (this.players.size >= MAX_PLAYERS) throw new Error("Lobby is full");
+      if (totalHumanSeats() >= GLOBAL_SEAT_CAP) throw new Error("Server is full");
       player = this.makePlayer(id, handle, false, mode);
       this.players.set(id, player);
     } else {
@@ -718,7 +719,14 @@ interface RoomOwner {
 
 const ROOM_CREATE_WINDOW_MS = 10 * 60_000;
 const MAX_ROOM_CREATES_PER_OWNER = 3;
+const GLOBAL_ROOM_CREATE_WINDOW_MS = 60_000;
+const MAX_GLOBAL_ROOM_CREATES = 10;
+const MAX_ROOM_CREATE_KEYS = 2_000;
+const ROOM_CREATE_SWEEP_MS = 60_000;
+const GLOBAL_SEAT_CAP = 400;
 const roomCreateKey = "__rugRocketRoomCreates__";
+const globalRoomCreateKey = "__rugRocketGlobalRoomCreates__";
+const roomCreateSweepKey = "__rugRocketRoomCreateSweepAt__";
 
 const roomsKey = "__rugRocketRooms__";
 const versionKey = "__rugRocketEngineVersion__";
@@ -747,7 +755,14 @@ function roomMap(): Map<string, RoomRecord> {
   return g[roomsKey];
 }
 
+function totalHumanSeats() {
+  let count = 0;
+  for (const room of roomMap().values()) count += room.engine.humanCount();
+  return count;
+}
+
 export function evictIdleRooms(now = Date.now()) {
+  pruneRoomCreateHistory(now);
   const rooms = roomMap();
   for (const [roomId, room] of rooms) {
     if (roomId === PUBLIC_ROOM) continue;
@@ -775,13 +790,51 @@ function roomCreateStamps(): Map<string, number[]> {
   return g[roomCreateKey];
 }
 
+function pruneRoomCreateHistory(now: number, force = false) {
+  const g = globalThis as typeof globalThis & { [roomCreateSweepKey]?: number };
+  const stamps = roomCreateStamps();
+  const sweepDue = force || now - (g[roomCreateSweepKey] ?? 0) >= ROOM_CREATE_SWEEP_MS || stamps.size > MAX_ROOM_CREATE_KEYS;
+  if (sweepDue) {
+    for (const [key, times] of stamps) {
+      const recent = times.filter((at) => now - at < ROOM_CREATE_WINDOW_MS);
+      if (recent.length === 0) stamps.delete(key);
+      else stamps.set(key, recent);
+    }
+    g[roomCreateSweepKey] = now;
+  }
+  if (stamps.size > MAX_ROOM_CREATE_KEYS) {
+    const oldest = [...stamps.entries()].sort((a, b) => Math.max(...a[1], 0) - Math.max(...b[1], 0));
+    for (const [key] of oldest) {
+      if (stamps.size <= MAX_ROOM_CREATE_KEYS) break;
+      stamps.delete(key);
+    }
+  }
+  const globalStamps = globalRoomCreateStamps().filter((at) => now - at < GLOBAL_ROOM_CREATE_WINDOW_MS);
+  globalRoomCreateStamps().length = 0;
+  globalRoomCreateStamps().push(...globalStamps);
+}
+
+function globalRoomCreateStamps(): number[] {
+  const g = globalThis as typeof globalThis & { [globalRoomCreateKey]?: number[] };
+  if (!g[globalRoomCreateKey]) g[globalRoomCreateKey] = [];
+  return g[globalRoomCreateKey];
+}
+
+function allowGlobalRoomCreate(now: number) {
+  pruneRoomCreateHistory(now, true);
+  return globalRoomCreateStamps().length < MAX_GLOBAL_ROOM_CREATES;
+}
+
 function allowRoomCreate(ownerKey: string, now: number) {
+  pruneRoomCreateHistory(now, true);
   const stamps = roomCreateStamps();
   const recent = (stamps.get(ownerKey) ?? []).filter((at) => now - at < ROOM_CREATE_WINDOW_MS);
+  if (recent.length === 0) stamps.delete(ownerKey);
   if (recent.length >= MAX_ROOM_CREATES_PER_OWNER) {
     stamps.set(ownerKey, recent);
     return false;
   }
+  if (!stamps.has(ownerKey) && stamps.size >= MAX_ROOM_CREATE_KEYS) return false;
   recent.push(now);
   stamps.set(ownerKey, recent);
   return true;
@@ -795,6 +848,7 @@ function ownsRoom(room: RoomRecord, owner: RoomOwner) {
 export function createPrivateRoom(owner: RoomOwner): string {
   evictIdleRooms();
   const now = Date.now();
+  if (!allowGlobalRoomCreate(now)) throw new Error("Too many squad rooms");
   if (owner.peerKey && !allowRoomCreate(owner.peerKey, now)) throw new Error("Too many squad rooms");
   if (owner.clientKey && !allowRoomCreate(owner.clientKey, now)) {
     throw new Error("Too many squad rooms");
@@ -821,6 +875,7 @@ export function createPrivateRoom(owner: RoomOwner): string {
       peerKey: owner.peerKey,
       clientKey: owner.clientKey,
     });
+    globalRoomCreateStamps().push(now);
     return code;
   }
   throw new Error("Could not create room");

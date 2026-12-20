@@ -10,7 +10,7 @@ import {
 
 export const dynamic = "force-dynamic";
 
-const MAX_STREAMS = 256;
+const MAX_STREAMS = 250;
 const MAX_STREAMS_PER_CLIENT = 4;
 const MAX_STREAMS_PER_PEER = 4;
 
@@ -59,7 +59,7 @@ export async function GET(request: Request) {
   }
   if (streams().size >= MAX_STREAMS) {
     return appendCookies(
-      Response.json({ error: "Live feed is at capacity" }, { status: 429 }),
+      Response.json({ error: "Live feed is at capacity" }, { status: 503 }),
       [client.setCookie],
     );
   }

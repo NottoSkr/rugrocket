@@ -219,9 +219,11 @@ export async function POST(request: Request) {
       message === "Too many squad rooms" ||
       message === "You already have an active squad room"
         ? 429
-        : message === "Room not found"
-          ? 404
-          : 400;
+        : message === "Server is full"
+          ? 503
+          : message === "Room not found"
+            ? 404
+            : 400;
     return jsonWithCookies({ error: message }, status, [client.setCookie]);
   }
 }
