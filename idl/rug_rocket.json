@@ -1786,7 +1786,7 @@
     {
       "name": "toggle_boost",
       "docs": [
-        "Mid-flight 2x BOOST. Doubles personal climb and halves the personal rug window."
+        "Mid-flight 2x BOOST. Doubles personal climb. Blowout heat is independent of the crash point."
       ],
       "discriminator": [
         117,
@@ -2179,6 +2179,10 @@
             "type": "u32"
           },
           {
+            "name": "cashout_ts",
+            "type": "i64"
+          },
+          {
             "name": "payout",
             "type": "u64"
           },
@@ -2260,6 +2264,10 @@
           },
           {
             "name": "flight_started_at",
+            "type": "i64"
+          },
+          {
+            "name": "crashed_at_ts",
             "type": "i64"
           },
           {

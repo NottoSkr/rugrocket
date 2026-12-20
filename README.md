@@ -63,7 +63,7 @@ Chart multipliers stop at the 10,000.00x cap in both the TypeScript engine and t
 While riding, a player can toggle boost:
 
 - Personal multiplier = `1 + (chart - 1) * 2`
-- If the personal multiplier reaches the hidden crash point, that player blows out even if the chart candle is still green
+- A boosted rider blows out at an independent hidden heat threshold, not at the round crash point
 - The HUD heat meter rises faster under boost
 
 ## Program layout

@@ -111,6 +111,14 @@ mod tests {
     }
 
     #[test]
+    fn late_cashout_does_not_survive_the_revealed_crash() {
+        assert!(crate::cashout_survives_crash(true, 199, 10, 200, 11));
+        assert!(!crate::cashout_survives_crash(true, 200, 10, 200, 11));
+        assert!(!crate::cashout_survives_crash(true, 199, 11, 200, 11));
+        assert!(!crate::cashout_survives_crash(false, 150, 10, 200, 11));
+    }
+
+    #[test]
     fn boost_doubles_climb_above_one() {
         assert_eq!(personal_multiplier_bps(200, false), 200);
         assert_eq!(personal_multiplier_bps(200, true), 300);

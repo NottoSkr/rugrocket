@@ -49,6 +49,7 @@ interface InternalPlayer extends LobbyPlayer {
   mode: "demo" | "wallet";
   cashTarget: number | null;
   boostAt: number | null;
+  blowoutAt: number | null;
   lastSeen: number;
 }
 
@@ -228,6 +229,7 @@ class GameEngine {
       throw new Error("Boost is only live mid-flight");
     }
     player.boost = !player.boost;
+    if (player.boost) this.armBlowout(player);
     this.emit();
     return { boost: player.boost };
   }
@@ -239,8 +241,12 @@ class GameEngine {
     }
     const chart = this.currentChart();
     const personal = personalMultiplier(chart, player.boost);
-    if (personal >= this.round.crashPoint) {
-      this.rug(player, personal >= this.round.crashPoint && player.boost ? "blown" : "rugged");
+    if (chart >= this.round.crashPoint) {
+      this.rug(player, "rugged");
+      throw new Error("Too late — DEV DUMPED");
+    }
+    if (player.boost && player.blowoutAt != null && personal >= player.blowoutAt) {
+      this.rug(player, "blown");
       throw new Error("Too late — DEV DUMPED");
     }
     this.lockCashout(player, personal);
@@ -305,6 +311,7 @@ class GameEngine {
       player.ejectAt = null;
       player.cashTarget = null;
       player.boostAt = null;
+      player.blowoutAt = null;
       player.status = "idle";
     }
     this.proof = null;
@@ -350,7 +357,9 @@ class GameEngine {
     for (const player of this.players.values()) {
       if (player.status === "riding") {
         const personal = personalMultiplier(chart, player.boost);
-        this.rug(player, player.boost && personal >= chart ? "blown" : "rugged");
+        const blown =
+          player.boost && player.blowoutAt != null && personal >= player.blowoutAt;
+        this.rug(player, blown ? "blown" : "rugged");
       }
     }
     this.round.phase = "crashed";
@@ -378,8 +387,9 @@ class GameEngine {
     const chart = this.currentChart();
     for (const player of this.players.values()) {
       if (player.status !== "riding" || !player.boost) continue;
+      this.armBlowout(player);
       const personal = personalMultiplier(chart, true);
-      if (personal >= this.round.crashPoint) this.rug(player, "blown");
+      if (player.blowoutAt != null && personal >= player.blowoutAt) this.rug(player, "blown");
     }
   }
 
@@ -401,10 +411,12 @@ class GameEngine {
       if (this.round.phase === "flying" && player.status === "riding") {
         if (player.boostAt && !player.boost && now >= player.boostAt) {
           player.boost = true;
+          this.armBlowout(player);
         }
         const chart = this.currentChart();
         const personal = personalMultiplier(chart, player.boost);
-        if (player.cashTarget && personal >= player.cashTarget && personal < this.round.crashPoint) {
+        const blown = player.boost && player.blowoutAt != null && personal >= player.blowoutAt;
+        if (player.cashTarget && personal >= player.cashTarget && chart < this.round.crashPoint && !blown) {
           this.lockCashout(player, personal);
           this.noteWhaleDump(player, personal);
         }
@@ -526,8 +538,10 @@ class GameEngine {
       if (!player.bot || player.status !== "riding" || player.cashTarget == null) continue;
       if (player.ejectAt === -1) continue;
       if (Math.random() > 0.012) continue;
-      const personal = personalMultiplier(this.currentChart(), player.boost);
-      if (personal >= this.round.crashPoint) continue;
+      const chart = this.currentChart();
+      const personal = personalMultiplier(chart, player.boost);
+      if (chart >= this.round.crashPoint) continue;
+      if (player.boost && player.blowoutAt != null && personal >= player.blowoutAt) continue;
       player.ejectAt = -1;
       this.lockCashout(player, personal);
       this.noteWhaleDump(player, personal);
@@ -616,6 +630,7 @@ class GameEngine {
       mode,
       cashTarget: null,
       boostAt: null,
+      blowoutAt: null,
       lastSeen: Date.now(),
     };
   }
@@ -646,6 +661,12 @@ class GameEngine {
       balance: player.balance,
       mode: player.mode,
     };
+  }
+
+  private armBlowout(player: InternalPlayer) {
+    if (player.blowoutAt != null) return;
+    // Independent CSPRNG draw. This threshold is never derived from the round crash bytes.
+    player.blowoutAt = crashPointFromRandomness(randomBytes(32));
   }
 
   private require(id: string) {
@@ -697,7 +718,7 @@ const roomCreateKey = "__rugRocketRoomCreates__";
 
 const roomsKey = "__rugRocketRooms__";
 const versionKey = "__rugRocketEngineVersion__";
-const ENGINE_VERSION = 7;
+const ENGINE_VERSION = 8;
 
 function roomMap(): Map<string, RoomRecord> {
   const g = globalThis as typeof globalThis & {

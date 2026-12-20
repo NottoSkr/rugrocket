@@ -78,6 +78,7 @@ pub mod rug_rocket {
         round.vrf_fulfilled = false;
         round.betting_ends_at = Clock::get()?.unix_timestamp + 6;
         round.flight_started_at = 0;
+        round.crashed_at_ts = 0;
         round.total_pot = 0;
         round.escrow_lamports = 0;
         round.carryover_lamports = config.carryover_lamports;
@@ -157,6 +158,7 @@ pub mod rug_rocket {
         bet.cashed_out = false;
         bet.rugged = false;
         bet.cashout_bps = 0;
+        bet.cashout_ts = 0;
         bet.payout = 0;
         bet.weight = 0;
         bet.settled = false;
@@ -222,6 +224,8 @@ pub mod rug_rocket {
         bet.boost = false;
         bet.cashed_out = false;
         bet.rugged = false;
+        bet.cashout_bps = 0;
+        bet.cashout_ts = 0;
         bet.weight = 0;
         round.total_pot = round
             .total_pot
@@ -237,7 +241,7 @@ pub mod rug_rocket {
         Ok(())
     }
 
-    /// Mid-flight 2x BOOST. Doubles personal climb and halves the personal rug window.
+    /// Mid-flight 2x BOOST. Doubles personal climb. Blowout heat is independent of the crash point.
     pub fn toggle_boost(ctx: Context<ToggleBoost>) -> Result<()> {
         let round = &ctx.accounts.round;
         require!(round.status == STATUS_FLYING, RugError::BadRoundStatus);
@@ -286,6 +290,8 @@ pub mod rug_rocket {
         require!(!bet.cashed_out && !bet.rugged, RugError::AlreadyResolved);
 
         let personal = personal_multiplier_bps(chart, bet.boost);
+        // crash_point_bps stays 0 until crash_round, so a late cash-out can still
+        // land here. settle_payout and crash_round reject it once the crash is revealed.
         if round.crash_point_bps > 0 && personal >= round.crash_point_bps {
             bet.rugged = true;
             return err!(RugError::PersonalBlowout);
@@ -293,6 +299,7 @@ pub mod rug_rocket {
 
         bet.cashed_out = true;
         bet.cashout_bps = personal;
+        bet.cashout_ts = now;
         bet.payout = 0;
         let weight = survivor_weight(bet.amount, personal).ok_or(RugError::InvalidAmount)?;
         bet.weight = weight;
@@ -397,32 +404,43 @@ pub mod rug_rocket {
             ctx.accounts.config.authority,
             RugError::Unauthorized
         );
-        let round = &mut ctx.accounts.round;
-        require!(round.status == STATUS_FLYING, RugError::BadRoundStatus);
-        require!(round.vrf_fulfilled, RugError::VrfPending);
-        let expected = crash_commitment(&randomness, round.round_id, &round.crash_salt);
-        require!(expected == round.crash_commitment, RugError::BadCrashReveal);
-        let revealed = crash_point_bps(&randomness);
-        round.crash_point_bps = revealed;
-        round.vrf_randomness = randomness;
+        let chart = {
+            let round = &mut ctx.accounts.round;
+            require!(round.status == STATUS_FLYING, RugError::BadRoundStatus);
+            require!(round.vrf_fulfilled, RugError::VrfPending);
+            let expected = crash_commitment(&randomness, round.round_id, &round.crash_salt);
+            require!(expected == round.crash_commitment, RugError::BadCrashReveal);
+            let revealed = crash_point_bps(&randomness);
+            round.crash_point_bps = revealed;
+            round.vrf_randomness = randomness;
 
-        let now = Clock::get()?.unix_timestamp;
-        let elapsed_ms = now
-            .saturating_sub(round.flight_started_at)
-            .max(0) as u64
-            * 1000;
-        let chart = chart_multiplier_bps(elapsed_ms);
-        require!(chart >= round.crash_point_bps, RugError::CrashTooEarly);
+            let now = Clock::get()?.unix_timestamp;
+            round.crashed_at_ts = now;
+            let elapsed_ms = now
+                .saturating_sub(round.flight_started_at)
+                .max(0) as u64
+                * 1000;
+            let chart = chart_multiplier_bps(elapsed_ms);
+            require!(chart >= round.crash_point_bps, RugError::CrashTooEarly);
+            chart
+        };
 
-        let bet = &mut ctx.accounts.player_bet;
-        if bet.joined && !bet.cashed_out {
-            let personal = personal_multiplier_bps(chart, bet.boost);
-            if personal >= round.crash_point_bps || chart >= round.crash_point_bps {
-                bet.rugged = true;
-                bet.payout = 0;
+        let round_key = ctx.accounts.round.key();
+        reclassify_bet_after_crash(&mut ctx.accounts.round, &mut ctx.accounts.player_bet, chart)?;
+        for account in ctx.remaining_accounts.iter() {
+            if account.key() == ctx.accounts.player_bet.key() {
+                continue;
             }
+            require_keys_eq!(*account.owner, crate::ID, RugError::Unauthorized);
+            require!(account.is_writable, RugError::Unauthorized);
+            let mut data = account.try_borrow_mut_data()?;
+            let mut bet = PlayerBet::try_deserialize(&mut &data[..])?;
+            require_keys_eq!(bet.round, round_key, RugError::Unauthorized);
+            reclassify_loaded_bet(&mut ctx.accounts.round, &mut bet, chart)?;
+            bet.try_serialize(&mut &mut data[..])?;
         }
 
+        let round = &mut ctx.accounts.round;
         round.status = STATUS_CRASHED;
         msg!("DEV DUMPED round {} at {} bps", round.round_id, round.crash_point_bps);
         Ok(())
@@ -441,7 +459,21 @@ pub mod rug_rocket {
         require_keys_eq!(bet.player, ctx.accounts.player.key(), RugError::Unauthorized);
 
         require!(ctx.accounts.round.pot_closed, RugError::BadRoundStatus);
-        let payout = if bet.cashed_out {
+        let counted_survivor = bet.cashed_out;
+        let survived = cashout_survives_crash(
+            bet.cashed_out,
+            bet.cashout_bps,
+            bet.cashout_ts,
+            ctx.accounts.round.crash_point_bps,
+            ctx.accounts.round.crashed_at_ts,
+        );
+        if bet.cashed_out && !survived {
+            bet.cashed_out = false;
+            bet.rugged = true;
+            bet.weight = 0;
+            bet.payout = 0;
+        }
+        let payout = if survived {
             survivor_payout(
                 ctx.accounts.round.distributable_lamports,
                 bet.weight,
@@ -466,7 +498,7 @@ pub mod rug_rocket {
                 payout,
             )?;
         }
-        if bet.cashed_out {
+        if counted_survivor {
             let round = &mut ctx.accounts.round;
             round.settled_survivors = round.settled_survivors.saturating_add(1);
         }
@@ -474,7 +506,7 @@ pub mod rug_rocket {
         bet.payout = payout;
         bet.escrowed = 0;
         bet.settled = true;
-        if !bet.cashed_out {
+        if !survived {
             bet.rugged = bet.joined;
         }
         Ok(())
@@ -931,6 +963,7 @@ pub struct Round {
     pub vrf_fulfilled: bool,
     pub betting_ends_at: i64,
     pub flight_started_at: i64,
+    pub crashed_at_ts: i64,
     pub total_pot: u64,
     /// Deposits still reserved for this round. Payouts and refunds for this
     /// round may use this reserve plus this round's claimed jackpot, never
@@ -965,6 +998,7 @@ pub struct PlayerBet {
     pub cashed_out: bool,
     pub rugged: bool,
     pub cashout_bps: u32,
+    pub cashout_ts: i64,
     pub payout: u64,
     pub weight: u128,
     pub settled: bool,
@@ -1005,6 +1039,51 @@ pub enum RugError {
     LobbyFull,
     #[msg("Crash reveal does not match the stored commitment")]
     BadCrashReveal,
+}
+
+pub fn cashout_survives_crash(
+    cashed_out: bool,
+    cashout_bps: u32,
+    cashout_ts: i64,
+    crash_point_bps: u32,
+    crashed_at_ts: i64,
+) -> bool {
+    cashed_out && cashout_bps < crash_point_bps && cashout_ts < crashed_at_ts
+}
+
+fn reclassify_bet_after_crash(round: &mut Round, bet: &mut PlayerBet, chart_bps: u32) -> Result<()> {
+    reclassify_loaded_bet(round, bet, chart_bps)
+}
+
+fn reclassify_loaded_bet(round: &mut Round, bet: &mut PlayerBet, chart_bps: u32) -> Result<()> {
+    if !bet.joined || bet.settled {
+        return Ok(());
+    }
+    if bet.cashed_out
+        && !cashout_survives_crash(
+            true,
+            bet.cashout_bps,
+            bet.cashout_ts,
+            round.crash_point_bps,
+            round.crashed_at_ts,
+        )
+    {
+        round.survivor_weight = round.survivor_weight.saturating_sub(bet.weight);
+        round.survivor_count = round.survivor_count.saturating_sub(1);
+        bet.cashed_out = false;
+        bet.rugged = true;
+        bet.weight = 0;
+        bet.payout = 0;
+        return Ok(());
+    }
+    if !bet.cashed_out {
+        let personal = personal_multiplier_bps(chart_bps, bet.boost);
+        if personal >= round.crash_point_bps || chart_bps >= round.crash_point_bps {
+            bet.rugged = true;
+            bet.payout = 0;
+        }
+    }
+    Ok(())
 }
 
 fn round_reserved(round: &Round) -> Result<u64> {
