@@ -41,6 +41,23 @@ function roomFromBody(raw: unknown) {
   return roomId;
 }
 
+function arcadeCallsign(playerId: string) {
+  const tail = playerId.replace(/[^a-z0-9]/gi, "").slice(-4).toUpperCase() || "ACE";
+  return `Pilot ${tail}`;
+}
+
+function identifyingHandle(handle: string) {
+  if (handle.includes("…") || handle.includes("...")) return true;
+  return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(handle);
+}
+
+function publicHandle(mode: "demo" | "wallet", raw: unknown, playerId: string) {
+  if (mode === "wallet") return arcadeCallsign(playerId);
+  const handle = String(raw || "anon").slice(0, 18);
+  if (!handle || identifyingHandle(handle)) return arcadeCallsign(playerId);
+  return handle;
+}
+
 export async function POST(request: Request) {
   const client = ensureClient(request);
   const clientKey = requestClientKey(request);
@@ -66,7 +83,7 @@ export async function POST(request: Request) {
       if (!allowNewSession(clientKey, peerKey, cookieless)) {
         return jsonWithCookies({ error: "Too many new lobby sessions" }, 429, [client.setCookie]);
       }
-      const created = createPrivateRoom();
+      const created = createPrivateRoom({ peerKey, clientKey });
       return jsonWithCookies({ ok: true, roomId: created }, 200, [client.setCookie]);
     }
 
@@ -79,11 +96,8 @@ export async function POST(request: Request) {
       const existingId = playerForSession(sessionToken);
       if (existingId && playerIsLive(existingId)) {
         const moved = movePlayerToRoom(existingId, roomId) ?? engine;
-        const wallet = moved.ensurePlayer(
-          existingId,
-          String(body.handle || "anon").slice(0, 18),
-          body.mode === "wallet" ? "wallet" : "demo",
-        );
+        const mode = body.mode === "wallet" ? "wallet" : "demo";
+        const wallet = moved.ensurePlayer(existingId, publicHandle(mode, body.handle, existingId), mode);
         return jsonWithCookies(
           { ok: true, wallet, snapshot: moved.snapshot() },
           200,
@@ -97,11 +111,8 @@ export async function POST(request: Request) {
         if (owned.length >= MAX_SEATS_PER_CLIENT) {
           const resumeId = owned[0];
           const moved = movePlayerToRoom(resumeId, roomId) ?? engine;
-          const wallet = moved.ensurePlayer(
-            resumeId,
-            String(body.handle || "anon").slice(0, 18),
-            body.mode === "wallet" ? "wallet" : "demo",
-          );
+          const mode = body.mode === "wallet" ? "wallet" : "demo";
+          const wallet = moved.ensurePlayer(resumeId, publicHandle(mode, body.handle, resumeId), mode);
           const token = createSession(resumeId, seatKey);
           bindClientSeat(peerKey, resumeId);
           return jsonWithCookies(
@@ -127,11 +138,8 @@ export async function POST(request: Request) {
       }
 
       const playerId = `p_${randomBytes(12).toString("hex")}`;
-      const wallet = engine.ensurePlayer(
-        playerId,
-        String(body.handle || "anon").slice(0, 18),
-        body.mode === "wallet" ? "wallet" : "demo",
-      );
+      const mode = body.mode === "wallet" ? "wallet" : "demo";
+      const wallet = engine.ensurePlayer(playerId, publicHandle(mode, body.handle, playerId), mode);
       const token = createSession(playerId, seatKey);
       bindClientSeat(peerKey, playerId);
       return jsonWithCookies(
@@ -198,7 +206,15 @@ export async function POST(request: Request) {
     return jsonWithCookies({ error: "Unknown action" }, 400, [client.setCookie]);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Action failed";
-    const status = message === "Lobby is full" ? 429 : message === "Room not found" ? 404 : 400;
+    const status =
+      message === "Lobby is full" ||
+      message === "Private rooms are full" ||
+      message === "Too many squad rooms" ||
+      message === "You already have an active squad room"
+        ? 429
+        : message === "Room not found"
+          ? 404
+          : 400;
     return jsonWithCookies({ error: message }, status, [client.setCookie]);
   }
 }

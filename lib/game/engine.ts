@@ -621,6 +621,8 @@ class GameEngine {
   }
 
   private publicPlayer(player: InternalPlayer): LobbyPlayer {
+    const hideRoundResult =
+      this.round.phase === "flying" && player.lastResult?.roundId === this.round.roundId;
     return {
       id: player.id,
       handle: player.handle,
@@ -633,7 +635,7 @@ class GameEngine {
       payout: player.payout,
       label: player.label,
       ejectAt: player.ejectAt,
-      lastResult: player.lastResult,
+      lastResult: hideRoundResult ? null : player.lastResult,
     };
   }
 
@@ -680,11 +682,22 @@ function derivationText(randomness: Uint8Array, crashPoint: number) {
 interface RoomRecord {
   engine: GameEngine;
   createdAt: number;
+  peerKey: string | null;
+  clientKey: string | null;
 }
+
+interface RoomOwner {
+  peerKey: string;
+  clientKey: string | null;
+}
+
+const ROOM_CREATE_WINDOW_MS = 10 * 60_000;
+const MAX_ROOM_CREATES_PER_OWNER = 3;
+const roomCreateKey = "__rugRocketRoomCreates__";
 
 const roomsKey = "__rugRocketRooms__";
 const versionKey = "__rugRocketEngineVersion__";
-const ENGINE_VERSION = 6;
+const ENGINE_VERSION = 7;
 
 function roomMap(): Map<string, RoomRecord> {
   const g = globalThis as typeof globalThis & {
@@ -699,7 +712,12 @@ function roomMap(): Map<string, RoomRecord> {
     g[versionKey] = ENGINE_VERSION;
   }
   if (!g[roomsKey].has(PUBLIC_ROOM)) {
-    g[roomsKey].set(PUBLIC_ROOM, { engine: new GameEngine(PUBLIC_ROOM), createdAt: Date.now() });
+    g[roomsKey].set(PUBLIC_ROOM, {
+      engine: new GameEngine(PUBLIC_ROOM),
+      createdAt: Date.now(),
+      peerKey: null,
+      clientKey: null,
+    });
   }
   return g[roomsKey];
 }
@@ -726,20 +744,58 @@ export function getEngine(roomId = PUBLIC_ROOM): GameEngine {
   return existing.engine;
 }
 
-export function createPrivateRoom(): string {
+function roomCreateStamps(): Map<string, number[]> {
+  const g = globalThis as typeof globalThis & { [roomCreateKey]?: Map<string, number[]> };
+  if (!(g[roomCreateKey] instanceof Map)) g[roomCreateKey] = new Map();
+  return g[roomCreateKey];
+}
+
+function allowRoomCreate(ownerKey: string, now: number) {
+  const stamps = roomCreateStamps();
+  const recent = (stamps.get(ownerKey) ?? []).filter((at) => now - at < ROOM_CREATE_WINDOW_MS);
+  if (recent.length >= MAX_ROOM_CREATES_PER_OWNER) {
+    stamps.set(ownerKey, recent);
+    return false;
+  }
+  recent.push(now);
+  stamps.set(ownerKey, recent);
+  return true;
+}
+
+function ownsRoom(room: RoomRecord, owner: RoomOwner) {
+  if (room.peerKey && room.peerKey === owner.peerKey) return true;
+  return Boolean(owner.clientKey && room.clientKey && room.clientKey === owner.clientKey);
+}
+
+export function createPrivateRoom(owner: RoomOwner): string {
   evictIdleRooms();
+  const now = Date.now();
+  if (!allowRoomCreate(owner.peerKey, now)) throw new Error("Too many squad rooms");
+  if (owner.clientKey && !allowRoomCreate(owner.clientKey, now)) {
+    throw new Error("Too many squad rooms");
+  }
   const rooms = roomMap();
+  for (const [roomId, room] of rooms) {
+    if (roomId === PUBLIC_ROOM || !ownsRoom(room, owner)) continue;
+    room.engine.pruneStale();
+    if (room.engine.humanCount() > 0) throw new Error("You already have an active squad room");
+    room.engine.stop();
+    rooms.delete(roomId);
+  }
   let privateCount = 0;
   for (const roomId of rooms.keys()) {
     if (roomId !== PUBLIC_ROOM) privateCount += 1;
   }
   if (privateCount >= MAX_PRIVATE_ROOMS) throw new Error("Private rooms are full");
   for (let attempt = 0; attempt < 8; attempt++) {
-    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    const bytes = randomBytes(4);
-    const code = `RUG-${Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join("")}`;
+    const code = randomBytes(9).toString("base64url");
     if (!normalizeRoomId(code) || rooms.has(code)) continue;
-    rooms.set(code, { engine: new GameEngine(code), createdAt: Date.now() });
+    rooms.set(code, {
+      engine: new GameEngine(code),
+      createdAt: now,
+      peerKey: owner.peerKey,
+      clientKey: owner.clientKey,
+    });
     return code;
   }
   throw new Error("Could not create room");

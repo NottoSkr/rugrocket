@@ -3,12 +3,13 @@ import test from "node:test";
 import { PUBLIC_ROOM, normalizeRoomId } from "./rooms.ts";
 import { scheduleShakeouts } from "./shakeout.ts";
 
-test("room ids stay short, uppercase, and reject junk", () => {
+test("room ids keep case, require high-entropy length, and reject junk", () => {
   assert.equal(normalizeRoomId("public"), PUBLIC_ROOM);
-  assert.equal(normalizeRoomId("rug-7k2m"), "RUG-7K2M");
+  assert.equal(normalizeRoomId("ab12CD_-xy"), "ab12CD_-xy");
+  assert.equal(normalizeRoomId("rug-7k2m"), "rug-7k2m");
   assert.equal(normalizeRoomId("nope!"), null);
-  assert.equal(normalizeRoomId("ab"), null);
-  assert.equal(normalizeRoomId("RUG-" + "A".repeat(20)), null);
+  assert.equal(normalizeRoomId("short"), null);
+  assert.equal(normalizeRoomId("a".repeat(25)), null);
   assert.equal(normalizeRoomId(12), null);
 });
 
