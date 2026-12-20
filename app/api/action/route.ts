@@ -1,15 +1,21 @@
 import { randomBytes } from "crypto";
 import { getEngine } from "@/lib/game/engine";
 import {
+  MAX_COOKIELESS_SEATS,
   MAX_SEATS_PER_CLIENT,
   allowClientAction,
   allowNewSession,
   appendCookies,
+  bindClientSeat,
+  clientSeatKey,
+  cookielessSeatCount,
   createSession,
   ensureClient,
   playerForSession,
   readSessionToken,
+  requestIsCookieless,
   requestIsSecure,
+  requestLimitKey,
   seatsForClient,
   sessionCookie,
 } from "@/lib/game/session";
@@ -23,6 +29,8 @@ function jsonWithCookies(body: unknown, status: number, cookies: Array<string | 
 export async function POST(request: Request) {
   const engine = getEngine();
   const client = ensureClient(request);
+  const limitKey = requestLimitKey(request);
+  const cookieless = requestIsCookieless(request);
   try {
     const body = (await request.json()) as {
       type?: string;
@@ -33,7 +41,7 @@ export async function POST(request: Request) {
 
     engine.pruneStale();
 
-    if (!allowClientAction(client.clientId)) {
+    if (!allowClientAction(limitKey, cookieless)) {
       return jsonWithCookies({ error: "Too many actions from this browser" }, 429, [client.setCookie]);
     }
 
@@ -53,23 +61,33 @@ export async function POST(request: Request) {
         );
       }
 
-      const owned = seatsForClient(client.clientId).filter((id) => engine.hasPlayer(id));
-      if (owned.length >= MAX_SEATS_PER_CLIENT) {
-        const resumeId = owned[0];
-        const wallet = engine.ensurePlayer(
-          resumeId,
-          String(body.handle || "anon").slice(0, 18),
-          body.mode === "wallet" ? "wallet" : "demo",
-        );
-        const token = createSession(resumeId, client.clientId);
-        return jsonWithCookies(
-          { ok: true, wallet, snapshot: engine.snapshot() },
-          200,
-          [client.setCookie, sessionCookie(token, requestIsSecure(request))],
-        );
+      const seatKey = clientSeatKey(client.clientId);
+      if (!cookieless) {
+        const owned = seatsForClient(seatKey).filter((id) => engine.hasPlayer(id));
+        if (owned.length >= MAX_SEATS_PER_CLIENT) {
+          const resumeId = owned[0];
+          const wallet = engine.ensurePlayer(
+            resumeId,
+            String(body.handle || "anon").slice(0, 18),
+            body.mode === "wallet" ? "wallet" : "demo",
+          );
+          const token = createSession(resumeId, seatKey);
+          return jsonWithCookies(
+            { ok: true, wallet, snapshot: engine.snapshot() },
+            200,
+            [client.setCookie, sessionCookie(token, requestIsSecure(request))],
+          );
+        }
+      } else {
+        const peerSeats = seatsForClient(limitKey).filter((id) => engine.hasPlayer(id));
+        if (peerSeats.length >= MAX_SEATS_PER_CLIENT || cookielessSeatCount() >= MAX_COOKIELESS_SEATS) {
+          return jsonWithCookies({ error: "Too many seats from this connection" }, 429, [
+            client.setCookie,
+          ]);
+        }
       }
 
-      if (!allowNewSession(client.clientId)) {
+      if (!allowNewSession(limitKey, cookieless)) {
         return jsonWithCookies({ error: "Too many new lobby sessions" }, 429, [client.setCookie]);
       }
 
@@ -79,7 +97,8 @@ export async function POST(request: Request) {
         String(body.handle || "anon").slice(0, 18),
         body.mode === "wallet" ? "wallet" : "demo",
       );
-      const token = createSession(playerId, client.clientId);
+      const token = createSession(playerId, seatKey);
+      if (cookieless) bindClientSeat(limitKey, playerId);
       return jsonWithCookies(
         { ok: true, wallet, snapshot: engine.snapshot() },
         200,

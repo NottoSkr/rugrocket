@@ -409,7 +409,17 @@
           }
         }
       ],
-      "args": []
+      "args": [
+        {
+          "name": "randomness",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
     },
     {
       "name": "delegate_bet",
@@ -2077,6 +2087,11 @@
       "code": 6014,
       "name": "LobbyFull",
       "msg": "Lobby is full"
+    },
+    {
+      "code": 6015,
+      "name": "BadCrashReveal",
+      "msg": "Crash reveal does not match the stored commitment"
     }
   ],
   "types": [
@@ -2218,6 +2233,24 @@
             }
           },
           {
+            "name": "crash_salt",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "crash_commitment",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
             "name": "vrf_fulfilled",
             "type": "bool"
           },
@@ -2271,7 +2304,23 @@
             "type": "u64"
           },
           {
+            "name": "fee_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "rollover_out",
+            "type": "u64"
+          },
+          {
+            "name": "pot_lamports",
+            "type": "u64"
+          },
+          {
             "name": "pot_closed",
+            "type": "bool"
+          },
+          {
+            "name": "finalized",
             "type": "bool"
           },
           {

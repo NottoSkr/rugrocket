@@ -15,9 +15,9 @@ use ephemeral_rollups_sdk::vrf::{
 mod crash;
 mod payout;
 
-use crash::{chart_multiplier_bps, crash_point_bps, personal_multiplier_bps};
+use crash::{chart_multiplier_bps, crash_commitment, crash_point_bps, personal_multiplier_bps};
 use payout::{
-    distributable_pot, round_pot, survivor_payout, survivor_weight, LOBBY_CAPACITY,
+    distributable_pot, finalize_release, round_pot, survivor_payout, survivor_weight, LOBBY_CAPACITY,
 };
 
 declare_id!("7eBPkKSGuG5zrUA4PpHkHbpopKGzD7Lhbg4yq6yjA9te");
@@ -73,6 +73,8 @@ pub mod rug_rocket {
         round.crash_point_bps = 0;
         round.vrf_randomness = [0u8; 32];
         round.caller_seed = caller_seed;
+        round.crash_salt = caller_seed;
+        round.crash_commitment = [0u8; 32];
         round.vrf_fulfilled = false;
         round.betting_ends_at = Clock::get()?.unix_timestamp + 6;
         round.flight_started_at = 0;
@@ -85,7 +87,11 @@ pub mod rug_rocket {
         round.player_count = 0;
         round.distributable_lamports = 0;
         round.paid_lamports = 0;
+        round.fee_lamports = 0;
+        round.rollover_out = 0;
+        round.pot_lamports = 0;
         round.pot_closed = false;
+        round.finalized = false;
         round.bump = ctx.bumps.round;
         round.authority = config.authority;
         config.carryover_lamports = 0;
@@ -129,14 +135,12 @@ pub mod rug_rocket {
     pub fn callback_crash(ctx: Context<CallbackCrash>, randomness: [u8; 32]) -> Result<()> {
         let round = &mut ctx.accounts.round;
         require!(!round.vrf_fulfilled, RugError::VrfAlreadyFulfilled);
-        round.vrf_randomness = randomness;
-        round.crash_point_bps = crash_point_bps(&randomness);
+        // Keep the crash point and raw draw off the public round until crash_round reveals them.
+        round.crash_commitment = crash_commitment(&randomness, round.round_id, &round.crash_salt);
+        round.crash_point_bps = 0;
+        round.vrf_randomness = [0u8; 32];
         round.vrf_fulfilled = true;
-        msg!(
-            "round {} crash locked at {} bps",
-            round.round_id,
-            round.crash_point_bps
-        );
+        msg!("round {} crash committed", round.round_id);
         Ok(())
     }
 
@@ -272,14 +276,17 @@ pub mod rug_rocket {
             .max(0) as u64
             * 1000;
         let chart = chart_multiplier_bps(elapsed_ms);
-        require!(chart < round.crash_point_bps, RugError::AlreadyCrashed);
+        // The crash point stays hidden until crash_round reveals it.
+        if round.crash_point_bps > 0 {
+            require!(chart < round.crash_point_bps, RugError::AlreadyCrashed);
+        }
 
         let bet = &mut ctx.accounts.player_bet;
         require!(bet.joined, RugError::NotJoined);
         require!(!bet.cashed_out && !bet.rugged, RugError::AlreadyResolved);
 
         let personal = personal_multiplier_bps(chart, bet.boost);
-        if personal >= round.crash_point_bps {
+        if round.crash_point_bps > 0 && personal >= round.crash_point_bps {
             bet.rugged = true;
             return err!(RugError::PersonalBlowout);
         }
@@ -323,13 +330,18 @@ pub mod rug_rocket {
         require!(!round.pot_closed, RugError::AlreadyResolved);
 
         let pot = round_pot(round.total_pot, round.carryover_lamports).ok_or(RugError::InvalidAmount)?;
+        round.pot_lamports = pot;
         if round.survivor_count == 0 || round.survivor_weight == 0 {
             reclassify_round_to_jackpot(&mut ctx.accounts.config, round, pot)?;
             round.distributable_lamports = 0;
+            round.fee_lamports = 0;
+            round.rollover_out = pot;
         } else {
-            let (distributable, _) =
+            let (distributable, fee) =
                 distributable_pot(pot, round.survivor_count).ok_or(RugError::InvalidAmount)?;
             round.distributable_lamports = distributable;
+            round.fee_lamports = fee;
+            round.rollover_out = 0;
         }
         round.pot_closed = true;
         round.status = STATUS_SETTLED;
@@ -351,22 +363,35 @@ pub mod rug_rocket {
         );
         let round = &mut ctx.accounts.round;
         require!(round.pot_closed, RugError::BadRoundStatus);
+        require!(!round.finalized, RugError::AlreadyResolved);
         require!(
             round.settled_survivors == round.survivor_count,
             RugError::BadRoundStatus
         );
-        let leftover = round
-            .escrow_lamports
-            .checked_add(round.carryover_lamports)
-            .ok_or(RugError::InvalidAmount)?;
-        if leftover > 0 {
-            release_round_funds(&mut ctx.accounts.config, round, leftover)?;
+        // pot - rollover_out - committed survivor payouts, and only after every
+        // survivor payout is settled. This cannot include unpaid player funds
+        // or the rollover jackpot.
+        let releasable = finalize_release(
+            round.pot_lamports,
+            round.rollover_out,
+            round.paid_lamports,
+            round.fee_lamports,
+            round.distributable_lamports,
+        )
+        .ok_or(RugError::InvalidAmount)?;
+        require!(
+            round_reserved(round)? >= releasable,
+            RugError::RoundInsolvent
+        );
+        if releasable > 0 {
+            release_round_funds(&mut ctx.accounts.config, round, releasable)?;
         }
+        round.finalized = true;
         Ok(())
     }
 
     /// Mark the round crashed and flag anyone still onboard as rugged.
-    pub fn crash_round(ctx: Context<CrashRound>) -> Result<()> {
+    pub fn crash_round(ctx: Context<CrashRound>, randomness: [u8; 32]) -> Result<()> {
         require_keys_eq!(
             ctx.accounts.authority.key(),
             ctx.accounts.config.authority,
@@ -375,6 +400,11 @@ pub mod rug_rocket {
         let round = &mut ctx.accounts.round;
         require!(round.status == STATUS_FLYING, RugError::BadRoundStatus);
         require!(round.vrf_fulfilled, RugError::VrfPending);
+        let expected = crash_commitment(&randomness, round.round_id, &round.crash_salt);
+        require!(expected == round.crash_commitment, RugError::BadCrashReveal);
+        let revealed = crash_point_bps(&randomness);
+        round.crash_point_bps = revealed;
+        round.vrf_randomness = randomness;
 
         let now = Clock::get()?.unix_timestamp;
         let elapsed_ms = now
@@ -896,6 +926,8 @@ pub struct Round {
     pub crash_point_bps: u32,
     pub vrf_randomness: [u8; 32],
     pub caller_seed: [u8; 32],
+    pub crash_salt: [u8; 32],
+    pub crash_commitment: [u8; 32],
     pub vrf_fulfilled: bool,
     pub betting_ends_at: i64,
     pub flight_started_at: i64,
@@ -911,7 +943,11 @@ pub struct Round {
     pub player_count: u16,
     pub distributable_lamports: u64,
     pub paid_lamports: u64,
+    pub fee_lamports: u64,
+    pub rollover_out: u64,
+    pub pot_lamports: u64,
     pub pot_closed: bool,
+    pub finalized: bool,
     pub authority: Pubkey,
     pub bump: u8,
 }
@@ -967,6 +1003,8 @@ pub enum RugError {
     RoundInsolvent,
     #[msg("Lobby is full")]
     LobbyFull,
+    #[msg("Crash reveal does not match the stored commitment")]
+    BadCrashReveal,
 }
 
 fn round_reserved(round: &Round) -> Result<u64> {

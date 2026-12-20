@@ -18,7 +18,15 @@ const SESSION_WINDOW_MS = 60_000;
 const ACTION_WINDOW_MS = 10_000;
 const MAX_NEW_SESSIONS_PER_CLIENT = 6;
 const MAX_ACTIONS_PER_CLIENT = 40;
+const MAX_COOKIELESS_NEW_SESSIONS = 12;
+const MAX_COOKIELESS_ACTIONS = 40;
 export const MAX_SEATS_PER_CLIENT = 1;
+export const MAX_COOKIELESS_STREAMS = 16;
+export const MAX_COOKIELESS_SEATS = 8;
+
+export function clientSeatKey(clientId: string): string {
+  return `client:${clientId}`;
+}
 
 function sessions(): Map<string, SessionRecord> {
   const g = globalThis as typeof globalThis & { [globalKey]?: Map<string, SessionRecord> };
@@ -68,6 +76,9 @@ function readSignedId(cookieValue: string | null): string | null {
   return token;
 }
 
+const cookielessSessionKey = "__rugRocketCookielessSessions__";
+const cookielessActionKey = "__rugRocketCookielessActions__";
+
 function rateMaps(): {
   sessions: Map<string, number[]>;
   actions: Map<string, number[]>;
@@ -79,6 +90,49 @@ function rateMaps(): {
   if (!g[rateKey]) g[rateKey] = new Map();
   if (!g[actionKey]) g[actionKey] = new Map();
   return { sessions: g[rateKey], actions: g[actionKey] };
+}
+
+function cookielessStamps(key: string): number[] {
+  const g = globalThis as typeof globalThis & { [key: string]: number[] | undefined };
+  if (!g[key]) g[key] = [];
+  return g[key];
+}
+
+function allowStampList(stamps: number[], windowMs: number, max: number): boolean {
+  const now = Date.now();
+  const recent = stamps.filter((at) => now - at < windowMs);
+  stamps.length = 0;
+  stamps.push(...recent);
+  if (recent.length >= max) return false;
+  stamps.push(now);
+  return true;
+}
+
+function isIp(value: string): boolean {
+  return value.length > 0 && value.length <= 64 && /^[0-9a-fA-F:.]+$/.test(value);
+}
+
+/** Connection address used only for cookieless rate limits. Seats never resume from this key alone when a signed client cookie is present. */
+export function connectionAddress(request: Request): string {
+  const realIp = request.headers.get("x-real-ip")?.trim() ?? "";
+  if (isIp(realIp)) return realIp;
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const hops = forwarded.split(",").map((part) => part.trim()).filter(Boolean);
+    const nearest = hops[hops.length - 1] ?? "";
+    if (isIp(nearest)) return nearest;
+  }
+  return "direct";
+}
+
+export function requestLimitKey(request: Request): string {
+  const clientId = readClientId(request);
+  if (clientId) return `client:${clientId}`;
+  return `peer:${connectionAddress(request)}`;
+}
+
+export function requestIsCookieless(request: Request): boolean {
+  return readClientId(request) == null;
 }
 
 function clientSeats(): Map<string, Set<string>> {
@@ -155,6 +209,14 @@ export function seatsForClient(clientId: string): string[] {
   return [...(clientSeats().get(clientId) ?? [])];
 }
 
+export function cookielessSeatCount(): number {
+  let count = 0;
+  for (const [key, seats] of clientSeats()) {
+    if (key.startsWith("peer:")) count += seats.size;
+  }
+  return count;
+}
+
 export function dropSessionsForPlayers(playerIds: string[]) {
   if (playerIds.length === 0) return;
   const drop = new Set(playerIds);
@@ -186,12 +248,28 @@ export function dropOrphanSessions(hasPlayer: (playerId: string) => boolean) {
   dropSessionsForPlayers(orphans);
 }
 
-export function allowNewSession(clientId: string): boolean {
-  return allowKeyed(rateMaps().sessions, clientId, SESSION_WINDOW_MS, MAX_NEW_SESSIONS_PER_CLIENT);
+export function allowNewSession(limitKey: string, cookieless = false): boolean {
+  if (!allowKeyed(rateMaps().sessions, limitKey, SESSION_WINDOW_MS, MAX_NEW_SESSIONS_PER_CLIENT)) {
+    return false;
+  }
+  if (!cookieless) return true;
+  return allowStampList(
+    cookielessStamps(cookielessSessionKey),
+    SESSION_WINDOW_MS,
+    MAX_COOKIELESS_NEW_SESSIONS,
+  );
 }
 
-export function allowClientAction(clientId: string): boolean {
-  return allowKeyed(rateMaps().actions, clientId, ACTION_WINDOW_MS, MAX_ACTIONS_PER_CLIENT);
+export function allowClientAction(limitKey: string, cookieless = false): boolean {
+  if (!allowKeyed(rateMaps().actions, limitKey, ACTION_WINDOW_MS, MAX_ACTIONS_PER_CLIENT)) {
+    return false;
+  }
+  if (!cookieless) return true;
+  return allowStampList(
+    cookielessStamps(cookielessActionKey),
+    ACTION_WINDOW_MS,
+    MAX_COOKIELESS_ACTIONS,
+  );
 }
 
 export function sessionCookie(token: string, secure: boolean): string {

@@ -9,6 +9,16 @@ const CHART_STEP_MICROS: u128 = 1_006_018;
 const CHART_SCALE: u128 = 1_000_000;
 const MAX_CHART_STEPS: u64 = 2_000;
 
+/// Bind a VRF draw to this round without publishing the crash point.
+pub fn crash_commitment(randomness: &[u8; 32], round_id: u64, salt: &[u8; 32]) -> [u8; 32] {
+    solana_sha256_hasher::hashv(&[
+        randomness.as_ref(),
+        &round_id.to_le_bytes(),
+        salt.as_ref(),
+    ])
+    .to_bytes()
+}
+
 /// Derive a crash multiplier in basis points (100 = 1.00x) from 32 VRF bytes.
 pub fn crash_point_bps(randomness: &[u8; 32]) -> u32 {
     let mut head = [0u8; 8];
@@ -71,6 +81,18 @@ pub fn personal_multiplier_bps(chart_bps: u32, boosted: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commitment_changes_when_the_draw_or_round_changes() {
+        let randomness = [7u8; 32];
+        let salt = [9u8; 32];
+        let first = crash_commitment(&randomness, 4, &salt);
+        assert_eq!(first, crash_commitment(&randomness, 4, &salt));
+        assert_ne!(first, crash_commitment(&randomness, 5, &salt));
+        let mut other = randomness;
+        other[0] = 8;
+        assert_ne!(first, crash_commitment(&other, 4, &salt));
+    }
 
     #[test]
     fn instant_rug_when_sample_divisible_by_33() {

@@ -1,5 +1,11 @@
 import { getEngine } from "@/lib/game/engine";
-import { appendCookies, ensureClient } from "@/lib/game/session";
+import {
+  MAX_COOKIELESS_STREAMS,
+  appendCookies,
+  ensureClient,
+  requestIsCookieless,
+  requestLimitKey,
+} from "@/lib/game/session";
 
 export const dynamic = "force-dynamic";
 
@@ -14,19 +20,35 @@ function streams(): Map<string, string> {
   return g[globalKey];
 }
 
-function streamsFor(clientId: string) {
+function streamsFor(limitKey: string) {
   let count = 0;
   for (const owner of streams().values()) {
-    if (owner === clientId) count += 1;
+    if (owner === limitKey) count += 1;
+  }
+  return count;
+}
+
+function cookielessStreams() {
+  let count = 0;
+  for (const owner of streams().values()) {
+    if (owner.startsWith("peer:")) count += 1;
   }
   return count;
 }
 
 export async function GET(request: Request) {
   const client = ensureClient(request);
-  if (streamsFor(client.clientId) >= MAX_STREAMS_PER_CLIENT) {
+  const limitKey = requestLimitKey(request);
+  const cookieless = requestIsCookieless(request);
+  if (streamsFor(limitKey) >= MAX_STREAMS_PER_CLIENT) {
     return appendCookies(
       Response.json({ error: "Live feed is at capacity for this browser" }, { status: 429 }),
+      [client.setCookie],
+    );
+  }
+  if (cookieless && cookielessStreams() >= MAX_COOKIELESS_STREAMS) {
+    return appendCookies(
+      Response.json({ error: "Live feed is at capacity for this connection" }, { status: 429 }),
       [client.setCookie],
     );
   }
@@ -38,7 +60,7 @@ export async function GET(request: Request) {
   }
 
   const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  streams().set(id, client.clientId);
+  streams().set(id, limitKey);
 
   const engine = getEngine();
   const encoder = new TextEncoder();

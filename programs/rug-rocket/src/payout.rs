@@ -22,6 +22,26 @@ pub fn distributable_pot(pot: u64, survivor_count: u16) -> Option<(u64, u64)> {
     Some((distributable, fee))
 }
 
+/// Lamports `finalize_round` may release: `pot - rollover_out - committed_payouts`.
+/// The result must equal protocol fee plus rounding dust, and only after those
+/// survivor payouts are already included in `committed_payouts`.
+pub fn finalize_release(
+    pot: u64,
+    rollover_out: u64,
+    committed_payouts: u64,
+    fee: u64,
+    distributable: u64,
+) -> Option<u64> {
+    let after_rollover = pot.checked_sub(rollover_out)?;
+    let releasable = after_rollover.checked_sub(committed_payouts)?;
+    let dust = distributable.checked_sub(committed_payouts)?;
+    let fee_and_dust = fee.checked_add(dust)?;
+    if releasable != fee_and_dust {
+        return None;
+    }
+    Some(releasable)
+}
+
 pub fn survivor_payout(distributable: u64, weight: u128, total_weight: u128) -> Option<u64> {
     if total_weight == 0 || weight == 0 {
         return Some(0);
@@ -112,6 +132,18 @@ mod tests {
         let (distributable, fee) = distributable_pot(250, 1).unwrap();
         assert_eq!(fee, 5);
         assert_eq!(survivor_payout(distributable, weight, weight).unwrap(), distributable);
+    }
+
+    #[test]
+    fn finalize_releases_only_fee_and_dust() {
+        let (distributable, fee) = distributable_pot(400, 2).unwrap();
+        let committed = 130 + 261;
+        assert_eq!(
+            finalize_release(400, 0, committed, fee, distributable).unwrap(),
+            fee + (distributable - committed)
+        );
+        assert_eq!(finalize_release(350, 350, 0, 0, 0).unwrap(), 0);
+        assert!(finalize_release(400, 0, committed, 0, distributable).is_none());
     }
 
     #[test]
