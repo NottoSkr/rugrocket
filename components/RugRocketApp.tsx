@@ -47,6 +47,8 @@ export function RugRocketApp() {
   const [holding, setHolding] = useState(false);
   const [inviteCopied, setInviteCopied] = useState(false);
   const holdArmed = useRef(false);
+  const cashSentAt = useRef(0);
+  const cashRequested = useRef(false);
   const joinInFlight = useRef<Promise<string> | null>(null);
   const roomRef = useRef(roomId);
   roomRef.current = roomId;
@@ -65,7 +67,7 @@ export function RugRocketApp() {
       const id = json.wallet?.id as string | undefined;
       if (!id) throw new Error("Join failed");
       setWallet(json.wallet);
-      setSnapshot(json.snapshot);
+      acceptSnapshot(json.snapshot);
       setPlayerId(id);
       return id;
     })();
@@ -117,13 +119,13 @@ export function RugRocketApp() {
     const source = new EventSource(`/api/stream?room=${encodeURIComponent(roomId)}`);
     source.onmessage = (event) => {
       if (closed) return;
-      setSnapshot(JSON.parse(event.data) as GameSnapshot);
+      acceptSnapshot(JSON.parse(event.data) as GameSnapshot);
     };
     source.onerror = () => {
       fetch(`/api/state?room=${encodeURIComponent(roomId)}`, { credentials: "same-origin" })
         .then((r) => r.json())
         .then((snap) => {
-          if (!closed && snap?.roomId) setSnapshot(snap);
+          if (!closed) acceptSnapshot(snap);
         })
         .catch(() => undefined);
     };
@@ -220,12 +222,22 @@ export function RugRocketApp() {
   const heat = heatPercent(personal, ridingBoost);
   const countdown = snapshot?.phase === "betting" || snapshot?.phase === "crashed" ? snapshot.countdownMs : 0;
   const lastResult = me?.lastResult ?? null;
+  const overheatedNow =
+    lastResult?.outcome === "blown" && snapshot != null && lastResult.roundId === snapshot.roundId;
   const resultReady =
     Boolean(lastResult) &&
-    (snapshot?.phase === "crashed" || (lastResult != null && snapshot != null && lastResult.roundId !== snapshot.roundId));
+    (overheatedNow ||
+      snapshot?.phase === "crashed" ||
+      (lastResult != null && snapshot != null && lastResult.roundId !== snapshot.roundId));
   const showResult = Boolean(resultReady && lastResult && dismissedResultRound !== lastResult.roundId);
 
+  function acceptSnapshot(next: GameSnapshot | null | undefined) {
+    if (!next?.roomId) return;
+    setSnapshot((prev) => (!prev || next.serverTime >= prev.serverTime ? next : prev));
+  }
+
   async function act(type: string, extra: Record<string, unknown> = {}) {
+    if (type === "boost" && cashRequested.current) return;
     setError(null);
     const send = () =>
       fetch("/api/action", {
@@ -244,11 +256,12 @@ export function RugRocketApp() {
         json = await res.json();
       }
       if (!res.ok) {
+        if (type === "boost" && cashRequested.current) return;
         setError(json.error || "Action failed");
         return;
       }
       if (json.wallet) setWallet(json.wallet);
-      if (json.snapshot) setSnapshot(json.snapshot);
+      if (json.snapshot) acceptSnapshot(json.snapshot);
     } catch (error) {
       setError(error instanceof Error ? error.message : "Action failed");
     }
@@ -275,11 +288,19 @@ export function RugRocketApp() {
     navigator.vibrate(Math.max(8, Math.min(28, Math.round(8 + level / 6))));
   }
 
+  function requestCashout() {
+    const now = Date.now();
+    if (now - cashSentAt.current < 350) return;
+    cashSentAt.current = now;
+    cashRequested.current = true;
+    void act("cashout");
+  }
+
   function releaseHold(canCash: boolean) {
     if (!holdArmed.current) return;
     holdArmed.current = false;
     setHolding(false);
-    if (canCash) void act("cashout");
+    if (canCash) requestCashout();
   }
 
   async function enterRoom(nextRoom: string) {
@@ -337,6 +358,10 @@ export function RugRocketApp() {
       setError(url);
     }
   }
+
+  useEffect(() => {
+    if (snapshot?.phase === "betting") cashRequested.current = false;
+  }, [snapshot?.phase, snapshot?.roundId]);
 
   useEffect(() => {
     if (!holding || !holdToFly) return;
@@ -608,11 +633,15 @@ export function RugRocketApp() {
               <div className="mt-2 grid grid-cols-[1fr_108px] gap-2">
                 <button
                   disabled={!canRide}
-                  onClick={() => {
-                    if (!holdToFly) void act("cashout");
+                  onClick={(event) => {
+                    if (!holdToFly && event.detail === 0) requestCashout();
                   }}
                   onPointerDown={(event) => {
-                    if (!holdToFly || !canRide) return;
+                    if (!canRide) return;
+                    if (!holdToFly) {
+                      requestCashout();
+                      return;
+                    }
                     event.preventDefault();
                     event.currentTarget.setPointerCapture(event.pointerId);
                     holdArmed.current = true;
@@ -622,7 +651,7 @@ export function RugRocketApp() {
                   onPointerUp={() => releaseHold(canRide)}
                   onPointerCancel={() => releaseHold(canRide)}
                   onLostPointerCapture={() => releaseHold(canRide)}
-                  className={`btn-cta btn-cash py-3 text-[13px] sm:text-[15px] ${holdToFly ? "touch-none select-none" : ""}`}
+                  className={`btn-cta btn-cash touch-manipulation py-3 text-[13px] sm:text-[15px] ${holdToFly ? "touch-none select-none" : ""}`}
                 >
                   {holdToFly ? (
                     <span className="flex flex-col items-center leading-tight">
@@ -644,7 +673,7 @@ export function RugRocketApp() {
                   disabled={!canRide}
                   data-armed={ridingBoost}
                   onClick={() => act("boost")}
-                  className="btn-boost flex flex-col items-center justify-center gap-0.5 py-2 text-[12px] font-bold"
+                  className="btn-boost flex touch-manipulation flex-col items-center justify-center gap-0.5 py-2 text-[12px] font-bold"
                 >
                   <span
                     className={`h-1.5 w-1.5 rounded-full ${
@@ -877,7 +906,7 @@ function RoundResultCard({
         </>
       ) : (
         <div className="mt-2 font-display text-3xl font-bold tracking-tight text-[#FF3B5C]">
-          Rugged @ {result.multiplier.toFixed(2)}x
+          {result.outcome === "blown" ? "OVERHEATED!" : `Rugged @ ${result.multiplier.toFixed(2)}x`}
         </div>
       )}
       <div className={`mt-3 font-display tabular text-5xl font-bold leading-none ${won ? "text-[#14F195]" : "text-[#FF3B5C]"}`}>

@@ -72,7 +72,9 @@ export async function POST(request: Request) {
       room?: string;
     };
 
-    if (!allowClientAction(clientKey, peerKey, cookieless)) {
+    // Cash out stays available even when the action budget is spent, so a boost
+    // tap cannot consume the slot a player needs to eject a moment later.
+    if (body.type !== "cashout" && !allowClientAction(clientKey, peerKey, cookieless)) {
       return jsonWithCookies({ error: "Too many actions from this browser" }, 429, [client.setCookie]);
     }
 
@@ -189,7 +191,7 @@ export async function POST(request: Request) {
     if (body.type === "cashout") {
       const wallet = seated.cashOut(playerId);
       return jsonWithCookies(
-        { ok: true, wallet, snapshot: engine.snapshot() },
+        { ok: true, wallet, snapshot: seated.snapshot() },
         200,
         [client.setCookie],
       );

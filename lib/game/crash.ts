@@ -39,6 +39,16 @@ export function chartMultiplier(elapsedMs: number): number {
   return Math.min(MAX_CRASH, Math.max(1, raw));
 }
 
+export function blowoutThresholdAbove(floor: number, bytes: Uint8Array | number[]): number {
+  const safeFloor = Number.isFinite(floor) ? Math.max(1, floor) : 1;
+  const drawn = crashPointFromRandomness(bytes);
+  if (drawn > safeFloor) return Math.min(MAX_PERSONAL, drawn);
+  const spare = Array.from(bytes).slice(8, 10);
+  const unit = ((spare[0] ?? 0) + (spare[1] ?? 0) * 256) / 65535;
+  const bumped = safeFloor + 0.2 + unit * 2.4;
+  return Math.min(MAX_PERSONAL, Math.max(safeFloor + 0.01, bumped));
+}
+
 export function personalMultiplier(chart: number, boosted: boolean): number {
   const safeChart = Number.isFinite(chart) ? Math.min(MAX_CRASH, Math.max(1, chart)) : 1;
   if (!boosted) return safeChart;

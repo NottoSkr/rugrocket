@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "crypto";
 import {
+  blowoutThresholdAbove,
   chartMultiplier,
   crashPointFromRandomness,
   exitLabel,
@@ -247,7 +248,7 @@ class GameEngine {
     }
     if (player.boost && player.blowoutAt != null && personal >= player.blowoutAt) {
       this.rug(player, "blown");
-      throw new Error("Too late — DEV DUMPED");
+      throw new Error("OVERHEATED!");
     }
     this.lockCashout(player, personal);
     this.noteWhaleDump(player, personal);
@@ -348,7 +349,7 @@ class GameEngine {
     this.round.flightStartedAt = now;
     this.round.crashAt = now + timeToCrashMs(this.round.crashPoint);
     this.round.phaseEndsAt = this.round.crashAt;
-    this.shakeouts = scheduleShakeouts(now, this.round.crashAt);
+    this.shakeouts = scheduleShakeouts(now);
     this.whaleDump = null;
   }
 
@@ -594,7 +595,7 @@ class GameEngine {
     player.status = status;
     player.cashoutAt = null;
     player.payout = 0;
-    player.label = status === "blown" ? "BOOST BLOWN" : "RUGGED";
+    player.label = status === "blown" ? "OVERHEATED!" : "RUGGED";
     player.ejectAt = Date.now();
     player.lastResult = {
       roundId: this.round.roundId,
@@ -637,7 +638,9 @@ class GameEngine {
 
   private publicPlayer(player: InternalPlayer): LobbyPlayer {
     const hideRoundResult =
-      this.round.phase === "flying" && player.lastResult?.roundId === this.round.roundId;
+      this.round.phase === "flying" &&
+      player.lastResult?.roundId === this.round.roundId &&
+      player.status !== "blown";
     return {
       id: player.id,
       handle: player.handle,
@@ -664,9 +667,10 @@ class GameEngine {
   }
 
   private armBlowout(player: InternalPlayer) {
-    if (player.blowoutAt != null) return;
-    // Independent CSPRNG draw. This threshold is never derived from the round crash bytes.
-    player.blowoutAt = crashPointFromRandomness(randomBytes(32));
+    const personal = personalMultiplier(this.currentChart(), true);
+    if (player.blowoutAt != null && player.blowoutAt > personal) return;
+    // Independent CSPRNG draw, kept strictly above the multiplier at the moment boost turns on.
+    player.blowoutAt = blowoutThresholdAbove(personal, randomBytes(32));
   }
 
   private require(id: string) {
@@ -718,7 +722,7 @@ const roomCreateKey = "__rugRocketRoomCreates__";
 
 const roomsKey = "__rugRocketRooms__";
 const versionKey = "__rugRocketEngineVersion__";
-const ENGINE_VERSION = 8;
+const ENGINE_VERSION = 9;
 
 function roomMap(): Map<string, RoomRecord> {
   const g = globalThis as typeof globalThis & {

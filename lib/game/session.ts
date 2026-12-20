@@ -17,9 +17,10 @@ const seatKey = "__rugRocketClientSeats__";
 const SESSION_WINDOW_MS = 60_000;
 const ACTION_WINDOW_MS = 10_000;
 const MAX_NEW_SESSIONS_PER_CLIENT = 6;
-const MAX_ACTIONS_PER_CLIENT = 40;
+const MAX_ACTIONS_PER_CLIENT = 180;
+const MAX_ACTIONS_PER_PEER = 2_400;
 const MAX_COOKIELESS_NEW_SESSIONS = 12;
-const MAX_COOKIELESS_ACTIONS = 40;
+const MAX_COOKIELESS_ACTIONS = 240;
 export const MAX_SEATS_PER_CLIENT = 1;
 export const MAX_COOKIELESS_STREAMS = 16;
 export const MAX_COOKIELESS_SEATS = 8;
@@ -290,7 +291,7 @@ export function allowClientAction(clientKey: string | null, peerKey: string, coo
       peerKey,
       ACTION_WINDOW_MS,
       MAX_ACTIONS_PER_CLIENT,
-      MAX_ACTIONS_PER_CLIENT,
+      MAX_ACTIONS_PER_PEER,
     )
   ) {
     return false;

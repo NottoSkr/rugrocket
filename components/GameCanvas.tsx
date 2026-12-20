@@ -243,7 +243,7 @@ function drawFrame(
       fx.chutes.push({
         id: player.id,
         handle: player.handle,
-        label: `${(player.cashoutAt ?? liveMult).toFixed(2)}x`,
+        label: player.status === "blown" ? "OVERHEATED!" : `${(player.cashoutAt ?? liveMult).toFixed(2)}x`,
         hue: player.hue,
         x: here.x - 18 - (slot % 4) * 28,
         y: here.y + 10 + Math.floor(slot / 4) * 16,

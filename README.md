@@ -2,7 +2,7 @@
 
 Real-time multiplayer Solana crash game for **MagicBlock Solana Blitz v11** (*Play the Market: Entertainment Finance*).
 
-The rocket rides a live green pump.fun-style candle. Everyone in the lobby shares the same round. Cash out and your handle ejects with a parachute. Stay too long and the red god-candle prints **DEV DUMPED**. Mid-flight **2x BOOST** doubles your personal climb and halves your personal rug window.
+The rocket rides a live green pump.fun-style candle. Everyone in the lobby shares the same round. Cash out and your handle ejects with a parachute. Stay too long and the red god-candle prints **DEV DUMPED**. Mid-flight **2x BOOST** doubles your personal climb. A boosted rider overheats at an independent hidden heat threshold.
 
 ## Play
 
@@ -63,7 +63,7 @@ Chart multipliers stop at the 10,000.00x cap in both the TypeScript engine and t
 While riding, a player can toggle boost:
 
 - Personal multiplier = `1 + (chart - 1) * 2`
-- A boosted rider blows out at an independent hidden heat threshold, not at the round crash point
+- A boosted rider overheats at an independent hidden heat threshold, drawn above the multiplier at the moment boost turns on
 - The HUD heat meter rises faster under boost
 
 ## Program layout

@@ -13,20 +13,20 @@ test("room ids keep case, require high-entropy length, and reject junk", () => {
   assert.equal(normalizeRoomId(12), null);
 });
 
-test("shakeout wicks end at least 1.5s before the hidden crash", () => {
+test("shakeout wicks are scheduled from flight start alone", () => {
   const started = 1_000_000;
-  for (const flightMs of [800, 3200, 5000, 9000, 16000]) {
-    for (let i = 0; i < 40; i++) {
-      const crashAt = started + flightMs;
-      const shakes = scheduleShakeouts(started, crashAt);
-      assert.equal(shakes.length <= 2, true);
-      if (flightMs < 3200) assert.equal(shakes.length, 0);
-      for (const shake of shakes) {
-        const duration = shake.end - shake.start;
-        assert.equal(duration >= 500 && duration <= 700, true);
-        assert.equal(shake.start >= started, true);
-        assert.equal(shake.end <= crashAt - 1500, true);
-      }
+  let sawLateWick = false;
+  for (let i = 0; i < 80; i++) {
+    const shakes = scheduleShakeouts(started);
+    assert.equal(shakes.length <= 2, true);
+    assert.equal(shakes.length >= 1, true);
+    for (const shake of shakes) {
+      const duration = shake.end - shake.start;
+      assert.equal(duration >= 500 && duration <= 700, true);
+      assert.equal(shake.start >= started + 700, true);
+      assert.equal(shake.end <= started + 16_000, true);
+      if (shake.start >= started + 6_000) sawLateWick = true;
     }
   }
+  assert.equal(sawLateWick, true);
 });

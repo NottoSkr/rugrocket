@@ -9,7 +9,7 @@
     "lint": "eslint",
     "anchor:build": "anchor build",
     "anchor:test": "cargo test --manifest-path programs/rug-rocket/Cargo.toml --lib",
-    "test": "node --experimental-strip-types --test lib/game/payout.test.ts lib/game/rooms.test.ts"
+    "test": "node --experimental-strip-types --test lib/game/payout.test.ts lib/game/rooms.test.ts lib/game/crash.test.ts"
   },
   "dependencies": {
     "@magicblock-labs/ephemeral-rollups-sdk": "^0.18.2",
