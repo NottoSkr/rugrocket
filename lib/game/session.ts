@@ -13,14 +13,18 @@ const globalKey = "__rugRocketSessions__";
 const secretKey = "__rugRocketSessionSecret__";
 const rateKey = "__rugRocketClientRates__";
 const actionKey = "__rugRocketClientActions__";
+const cashoutKey = "__rugRocketClientCashouts__";
 const seatKey = "__rugRocketClientSeats__";
 const SESSION_WINDOW_MS = 60_000;
 const ACTION_WINDOW_MS = 10_000;
 const MAX_NEW_SESSIONS_PER_CLIENT = 6;
 const MAX_ACTIONS_PER_CLIENT = 180;
 const MAX_ACTIONS_PER_PEER = 2_400;
+const MAX_CASHOUTS_PER_CLIENT = 10;
+const MAX_CASHOUTS_PER_PEER = 40;
 const MAX_COOKIELESS_NEW_SESSIONS = 12;
 const MAX_COOKIELESS_ACTIONS = 240;
+const MAX_COOKIELESS_CASHOUTS = 30;
 export const MAX_SEATS_PER_CLIENT = 1;
 export const MAX_COOKIELESS_STREAMS = 16;
 export const MAX_COOKIELESS_SEATS = 8;
@@ -79,18 +83,22 @@ function readSignedId(cookieValue: string | null): string | null {
 
 const cookielessSessionKey = "__rugRocketCookielessSessions__";
 const cookielessActionKey = "__rugRocketCookielessActions__";
+const cookielessCashoutKey = "__rugRocketCookielessCashouts__";
 
 function rateMaps(): {
   sessions: Map<string, number[]>;
   actions: Map<string, number[]>;
+  cashouts: Map<string, number[]>;
 } {
   const g = globalThis as typeof globalThis & {
     [rateKey]?: Map<string, number[]>;
     [actionKey]?: Map<string, number[]>;
+    [cashoutKey]?: Map<string, number[]>;
   };
   if (!g[rateKey]) g[rateKey] = new Map();
   if (!g[actionKey]) g[actionKey] = new Map();
-  return { sessions: g[rateKey], actions: g[actionKey] };
+  if (!g[cashoutKey]) g[cashoutKey] = new Map();
+  return { sessions: g[rateKey], actions: g[actionKey], cashouts: g[cashoutKey] };
 }
 
 function cookielessStamps(key: string): number[] {
@@ -113,19 +121,46 @@ function isIp(value: string): boolean {
   return value.length > 0 && value.length <= 64 && /^[0-9a-fA-F:.]+$/.test(value);
 }
 
-/** Platform connection address. Client-supplied X-Real-IP is ignored so a caller cannot pick the peer key. */
-export function connectionAddress(request: Request): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const hops = forwarded.split(",").map((part) => part.trim()).filter(Boolean);
-    const nearest = hops[hops.length - 1] ?? "";
-    if (isIp(nearest)) return nearest;
-  }
-  return "direct";
+function ipv4Octets(value: string): number[] | null {
+  const mapped = value.toLowerCase().startsWith("::ffff:") ? value.slice(7) : value;
+  const parts = mapped.split(".");
+  if (parts.length !== 4) return null;
+  const octets = parts.map((part) => Number(part));
+  if (octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return null;
+  return octets;
 }
 
-export function requestPeerKey(request: Request): string {
-  return `peer:${connectionAddress(request)}`;
+function isSharedHop(value: string): boolean {
+  const octets = ipv4Octets(value);
+  if (octets) {
+    const [a, b] = octets;
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+  const lower = value.toLowerCase();
+  return lower === "::1" || lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("fe80:");
+}
+
+/**
+ * Trusted client address for rate limits only. X-Real-IP and the leftmost
+ * forwarded hop are ignored because a caller can set them. Trailing private
+ * proxy hops are skipped so visitors are not collapsed onto the proxy address.
+ * A missing address returns null instead of one shared fallback key.
+ */
+export function connectionAddress(request: Request): string | null {
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (!forwarded) return null;
+  const hops = forwarded
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => isIp(part));
+  while (hops.length > 0 && isSharedHop(hops[hops.length - 1] ?? "")) hops.pop();
+  const nearest = hops[hops.length - 1] ?? "";
+  return nearest || null;
+}
+
+export function requestPeerKey(request: Request): string | null {
+  const address = connectionAddress(request);
+  return address ? `peer:${address}` : null;
 }
 
 export function requestClientKey(request: Request): string | null {
@@ -253,16 +288,17 @@ export function dropOrphanSessions(hasPlayer: (playerId: string) => boolean) {
 function allowPeerAndClient(
   buckets: Map<string, number[]>,
   clientKey: string | null,
-  peerKey: string,
+  peerKey: string | null,
   windowMs: number,
   clientMax: number,
   peerMax: number,
 ): boolean {
   if (clientKey && !allowKeyed(buckets, clientKey, windowMs, clientMax)) return false;
-  return allowKeyed(buckets, peerKey, windowMs, peerMax);
+  if (peerKey && !allowKeyed(buckets, peerKey, windowMs, peerMax)) return false;
+  return true;
 }
 
-export function allowNewSession(clientKey: string | null, peerKey: string, cookieless = false): boolean {
+export function allowNewSession(clientKey: string | null, peerKey: string | null, cookieless = false): boolean {
   if (
     !allowPeerAndClient(
       rateMaps().sessions,
@@ -283,7 +319,7 @@ export function allowNewSession(clientKey: string | null, peerKey: string, cooki
   );
 }
 
-export function allowClientAction(clientKey: string | null, peerKey: string, cookieless = false): boolean {
+export function allowClientAction(clientKey: string | null, peerKey: string | null, cookieless = false): boolean {
   if (
     !allowPeerAndClient(
       rateMaps().actions,
@@ -304,14 +340,35 @@ export function allowClientAction(clientKey: string | null, peerKey: string, coo
   );
 }
 
+export function allowCashOut(clientKey: string | null, peerKey: string | null, cookieless = false): boolean {
+  if (
+    !allowPeerAndClient(
+      rateMaps().cashouts,
+      clientKey,
+      peerKey,
+      ACTION_WINDOW_MS,
+      MAX_CASHOUTS_PER_CLIENT,
+      MAX_CASHOUTS_PER_PEER,
+    )
+  ) {
+    return false;
+  }
+  if (!cookieless) return true;
+  return allowStampList(
+    cookielessStamps(cookielessCashoutKey),
+    ACTION_WINDOW_MS,
+    MAX_COOKIELESS_CASHOUTS,
+  );
+}
+
 const erStatusKey = "__rugRocketErStatusRates__";
 const ER_STATUS_WINDOW_MS = 20_000;
 const MAX_ER_STATUS_PER_PEER = 12;
 
-export function allowErStatus(peerKey: string): boolean {
+export function allowErStatus(peerKey: string | null): boolean {
   const g = globalThis as typeof globalThis & { [erStatusKey]?: Map<string, number[]> };
   if (!g[erStatusKey]) g[erStatusKey] = new Map();
-  return allowKeyed(g[erStatusKey], peerKey, ER_STATUS_WINDOW_MS, MAX_ER_STATUS_PER_PEER);
+  return allowKeyed(g[erStatusKey], peerKey ?? "fallback:er-status", ER_STATUS_WINDOW_MS, MAX_ER_STATUS_PER_PEER);
 }
 
 export function sessionCookie(token: string, secure: boolean): string {

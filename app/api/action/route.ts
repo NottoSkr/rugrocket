@@ -10,6 +10,7 @@ import { PUBLIC_ROOM, normalizeRoomId } from "@/lib/game/rooms";
 import {
   MAX_COOKIELESS_SEATS,
   MAX_SEATS_PER_CLIENT,
+  allowCashOut,
   allowClientAction,
   allowNewSession,
   appendCookies,
@@ -72,9 +73,13 @@ export async function POST(request: Request) {
       room?: string;
     };
 
-    // Cash out stays available even when the action budget is spent, so a boost
-    // tap cannot consume the slot a player needs to eject a moment later.
-    if (body.type !== "cashout" && !allowClientAction(clientKey, peerKey, cookieless)) {
+    // Cash out has its own burst budget so a boost tap cannot spend the eject
+    // slot, while scripted cash-out floods still hit a hard ceiling.
+    if (body.type === "cashout") {
+      if (!allowCashOut(clientKey, peerKey, cookieless)) {
+        return jsonWithCookies({ error: "Too many cash-outs from this browser" }, 429, [client.setCookie]);
+      }
+    } else if (!allowClientAction(clientKey, peerKey, cookieless)) {
       return jsonWithCookies({ error: "Too many actions from this browser" }, 429, [client.setCookie]);
     }
 
@@ -116,7 +121,7 @@ export async function POST(request: Request) {
           const mode = body.mode === "wallet" ? "wallet" : "demo";
           const wallet = moved.ensurePlayer(resumeId, publicHandle(mode, body.handle, resumeId), mode);
           const token = createSession(resumeId, seatKey);
-          bindClientSeat(peerKey, resumeId);
+          if (peerKey) bindClientSeat(peerKey, resumeId);
           return jsonWithCookies(
             { ok: true, wallet, snapshot: moved.snapshot() },
             200,
@@ -125,9 +130,9 @@ export async function POST(request: Request) {
         }
       }
 
-      const peerSeats = seatsForClient(peerKey).filter((id) => playerIsLive(id));
+      const peerSeats = peerKey ? seatsForClient(peerKey).filter((id) => playerIsLive(id)) : [];
       if (
-        peerSeats.length >= MAX_SEATS_PER_CLIENT ||
+        (peerKey != null && peerSeats.length >= MAX_SEATS_PER_CLIENT) ||
         (cookieless && cookielessSeatCount() >= MAX_COOKIELESS_SEATS)
       ) {
         return jsonWithCookies({ error: "Too many seats from this connection" }, 429, [
@@ -143,7 +148,7 @@ export async function POST(request: Request) {
       const mode = body.mode === "wallet" ? "wallet" : "demo";
       const wallet = engine.ensurePlayer(playerId, publicHandle(mode, body.handle, playerId), mode);
       const token = createSession(playerId, seatKey);
-      bindClientSeat(peerKey, playerId);
+      if (peerKey) bindClientSeat(peerKey, playerId);
       return jsonWithCookies(
         { ok: true, wallet, snapshot: engine.snapshot() },
         200,

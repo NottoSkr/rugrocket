@@ -1,6 +1,7 @@
 import { getEngine } from "@/lib/game/engine";
 import { PUBLIC_ROOM, normalizeRoomId } from "@/lib/game/rooms";
 import {
+  MAX_COOKIELESS_STREAMS,
   appendCookies,
   ensureClient,
   requestClientKey,
@@ -17,7 +18,7 @@ const globalKey = "__rugRocketStreams__";
 
 interface StreamOwner {
   clientKey: string | null;
-  peerKey: string;
+  peerKey: string | null;
 }
 
 function streams(): Map<string, StreamOwner> {
@@ -44,7 +45,13 @@ export async function GET(request: Request) {
       [client.setCookie],
     );
   }
-  if (streamsFor((owner) => owner.peerKey === peerKey) >= MAX_STREAMS_PER_PEER) {
+  if (peerKey && streamsFor((owner) => owner.peerKey === peerKey) >= MAX_STREAMS_PER_PEER) {
+    return appendCookies(
+      Response.json({ error: "Live feed is at capacity for this connection" }, { status: 429 }),
+      [client.setCookie],
+    );
+  }
+  if (!clientKey && !peerKey && streamsFor((owner) => !owner.clientKey && !owner.peerKey) >= MAX_COOKIELESS_STREAMS) {
     return appendCookies(
       Response.json({ error: "Live feed is at capacity for this connection" }, { status: 429 }),
       [client.setCookie],

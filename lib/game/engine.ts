@@ -712,7 +712,7 @@ interface RoomRecord {
 }
 
 interface RoomOwner {
-  peerKey: string;
+  peerKey: string | null;
   clientKey: string | null;
 }
 
@@ -795,7 +795,7 @@ function ownsRoom(room: RoomRecord, owner: RoomOwner) {
 export function createPrivateRoom(owner: RoomOwner): string {
   evictIdleRooms();
   const now = Date.now();
-  if (!allowRoomCreate(owner.peerKey, now)) throw new Error("Too many squad rooms");
+  if (owner.peerKey && !allowRoomCreate(owner.peerKey, now)) throw new Error("Too many squad rooms");
   if (owner.clientKey && !allowRoomCreate(owner.clientKey, now)) {
     throw new Error("Too many squad rooms");
   }
