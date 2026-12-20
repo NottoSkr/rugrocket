@@ -214,6 +214,12 @@ function drawFrame(
         : chartMultiplier(elapsed);
 
   const pose = flightPose(w, h, elapsed, snap.phase, t, heat);
+  const shaking = Boolean(snap.shakeout && snap.phase === "flying");
+  drawFlightCurve(ctx, w, h, elapsed, snap.phase, t, theme, shaking);
+  if (shaking) {
+    pose.y += 18 + Math.sin(t / 28) * 6;
+    pose.angle += 0.22;
+  }
   const here = { x: pose.x, y: pose.y };
   const angle = pose.angle;
 
@@ -265,6 +271,27 @@ function drawFrame(
 
   if (snap.phase === "flying") {
     if (boosted) drawSpeedLines(ctx, w, h, angle, t, worldScroll(elapsed, liveMult, snap.phase, t));
+    if (shaking) {
+      const vignette = ctx.createRadialGradient(w / 2, h / 2, h * 0.2, w / 2, h / 2, h * 0.72);
+      vignette.addColorStop(0, "rgba(255, 40, 70, 0)");
+      vignette.addColorStop(1, "rgba(180, 12, 36, 0.42)");
+      ctx.fillStyle = vignette;
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = "rgba(255, 59, 92, 0.16)";
+      ctx.fillRect(0, 0, w, h);
+      if (Math.floor(t / 80) !== Math.floor((t - 16) / 80)) for (let i = 0; i < 3; i++) {
+        fx.particles.push({
+          x: here.x,
+          y: here.y + 8,
+          vx: (Math.random() - 0.5) * 2.4,
+          vy: 0.6 + Math.random() * 1.8,
+          life: 0.7,
+          size: 1.4 + Math.random() * 1.6,
+          color: i % 2 ? "#ff8a3c" : "#ff3b5c",
+          kind: "spark",
+        });
+      }
+    }
   }
 
   if (snap.phase === "crashed" && !fx.exploded) {
@@ -498,6 +525,55 @@ function drawEjectTags(
     ctx.fillStyle = chute.rugged ? "#ffb3bf" : theme.accent;
     ctx.fillText(tag, x + 6, y);
   });
+}
+
+function drawFlightCurve(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  elapsed: number,
+  phase: string,
+  t: number,
+  theme: GameTheme,
+  shaking: boolean,
+) {
+  if (phase !== "flying" && phase !== "crashed") return;
+  const steps = 32;
+  const windowMs = 2400;
+  ctx.beginPath();
+  for (let i = steps; i >= 0; i--) {
+    const age = (windowMs * i) / steps;
+    const sample = Math.max(0, elapsed - age);
+    const mult = chartMultiplier(sample);
+    const x = w * 0.08 + (1 - age / windowMs) * w * 0.78;
+    const climb = Math.min(1, Math.log(Math.max(1, mult)) / Math.log(8));
+    const dip = shaking && i < 8 ? (8 - i) * 4.2 : 0;
+    const y = h * 0.78 - climb * h * 0.42 + dip;
+    if (i === steps) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = shaking ? "rgba(255, 90, 110, 0.98)" : "rgba(255, 255, 255, 0.88)";
+  ctx.globalAlpha = 1;
+  ctx.lineWidth = shaking ? 4.5 : 3;
+  ctx.shadowColor = shaking ? "#ff3b5c" : theme.accent;
+  ctx.shadowBlur = shaking ? 18 : 12;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = 1;
+  if (shaking) {
+    const mult = chartMultiplier(elapsed);
+    const climb = Math.min(1, Math.log(Math.max(1, mult)) / Math.log(8));
+    const x = w * 0.08 + w * 0.78;
+    const y = h * 0.78 - climb * h * 0.42;
+    ctx.strokeStyle = "#ff3b5c";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x, y - 10);
+    ctx.lineTo(x, y + 28);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(255, 59, 92, 0.9)";
+    ctx.fillRect(x - 4, y + 6, 8, 18);
+  }
 }
 
 function drawHudMultiplier(

@@ -1,4 +1,5 @@
 import { getEngine } from "@/lib/game/engine";
+import { PUBLIC_ROOM, normalizeRoomId } from "@/lib/game/rooms";
 import {
   appendCookies,
   ensureClient,
@@ -56,10 +57,21 @@ export async function GET(request: Request) {
     );
   }
 
+  const requested = new URL(request.url).searchParams.get("room");
+  const roomId = requested ? normalizeRoomId(requested) : PUBLIC_ROOM;
+  if (!roomId) {
+    return appendCookies(Response.json({ error: "Invalid room" }, { status: 400 }), [client.setCookie]);
+  }
+  let engine;
+  try {
+    engine = getEngine(roomId);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Room not found";
+    return appendCookies(Response.json({ error: message }, { status: 404 }), [client.setCookie]);
+  }
+
   const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   streams().set(id, { clientKey, peerKey });
-
-  const engine = getEngine();
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;

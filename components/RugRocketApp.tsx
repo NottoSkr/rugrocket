@@ -13,6 +13,7 @@ import {
   resolveTheme,
   type ThemePreference,
 } from "@/lib/game/themes";
+import { PUBLIC_ROOM, normalizeRoomId } from "@/lib/game/rooms";
 import type { GameSnapshot, PlayerWallet, RoundResult, VrfProof } from "@/lib/game/types";
 
 const PROGRAM_ID =
@@ -20,6 +21,7 @@ const PROGRAM_ID =
   "7eBPkKSGuG5zrUA4PpHkHbpopKGzD7Lhbg4yq6yjA9te";
 
 const QUICK_BETS = ["0.10", "0.25", "1.00"] as const;
+const HOLD_STORAGE_KEY = "rug-rocket-hold-to-fly";
 
 export function RugRocketApp() {
   const { publicKey, connected } = useWallet();
@@ -38,8 +40,17 @@ export function RugRocketApp() {
   const [themePref, setThemePref] = useState<ThemePreference>("auto");
   const [clientReady, setClientReady] = useState(false);
   const [lobbyOpen, setLobbyOpen] = useState(false);
+  const [roomId, setRoomId] = useState(PUBLIC_ROOM);
+  const [roomsOpen, setRoomsOpen] = useState(false);
+  const [roomCode, setRoomCode] = useState("");
+  const [holdToFly, setHoldToFly] = useState(false);
+  const [holding, setHolding] = useState(false);
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const holdArmed = useRef(false);
   const joinInFlight = useRef<Promise<string> | null>(null);
-  const join = useCallback((mode: "demo" | "wallet", handle: string) => {
+  const roomRef = useRef(roomId);
+  roomRef.current = roomId;
+  const join = useCallback((mode: "demo" | "wallet", handle: string, room = roomRef.current) => {
     const previous = joinInFlight.current;
     const run = (async () => {
       if (previous) await previous.catch(() => undefined);
@@ -47,7 +58,7 @@ export function RugRocketApp() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "same-origin",
-        body: JSON.stringify({ type: "join", handle, mode }),
+        body: JSON.stringify({ type: "join", handle, mode, room }),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Join failed");
@@ -65,36 +76,54 @@ export function RugRocketApp() {
   }, []);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const requested = normalizeRoomId(params.get("room"));
+    if (requested) setRoomId(requested);
+    const savedHold = window.localStorage.getItem(HOLD_STORAGE_KEY);
+    if (savedHold === "1") setHoldToFly(true);
+  }, []);
+
+  useEffect(() => {
     let closed = false;
-    fetch("/api/state", { credentials: "same-origin" })
-      .then((response) => response.json())
+    fetch(`/api/state?room=${encodeURIComponent(roomId)}`, { credentials: "same-origin" })
+      .then(async (response) => {
+        const snap = await response.json();
+        if (!response.ok) throw new Error(snap.error || "Room not found");
+        return snap as GameSnapshot;
+      })
       .then((snap) => {
         if (!closed) {
-          setSnapshot(snap as GameSnapshot);
+          setSnapshot(snap);
           setClientReady(true);
         }
       })
       .catch(() => {
-        if (!closed) setClientReady(true);
+        if (!closed) {
+          if (roomId !== PUBLIC_ROOM) {
+            setRoomId(PUBLIC_ROOM);
+            setError("Room not found");
+          }
+          setClientReady(true);
+        }
       });
     return () => {
       closed = true;
     };
-  }, []);
+  }, [roomId]);
 
   useEffect(() => {
     if (!clientReady) return;
     let closed = false;
-    const source = new EventSource("/api/stream");
+    const source = new EventSource(`/api/stream?room=${encodeURIComponent(roomId)}`);
     source.onmessage = (event) => {
       if (closed) return;
       setSnapshot(JSON.parse(event.data) as GameSnapshot);
     };
     source.onerror = () => {
-      fetch("/api/state", { credentials: "same-origin" })
+      fetch(`/api/state?room=${encodeURIComponent(roomId)}`, { credentials: "same-origin" })
         .then((r) => r.json())
         .then((snap) => {
-          if (!closed) setSnapshot(snap);
+          if (!closed && snap?.roomId) setSnapshot(snap);
         })
         .catch(() => undefined);
     };
@@ -102,7 +131,7 @@ export function RugRocketApp() {
       closed = true;
       source.close();
     };
-  }, [clientReady]);
+  }, [clientReady, roomId]);
 
   useEffect(() => {
     const load = () => {
@@ -146,7 +175,7 @@ export function RugRocketApp() {
     join("demo", "you").catch((error) => {
       setError(error instanceof Error ? error.message : "Join failed");
     });
-  }, [clientReady, join]);
+  }, [clientReady, join, roomId]);
 
   useEffect(() => {
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
@@ -162,7 +191,7 @@ export function RugRocketApp() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "same-origin",
-        body: JSON.stringify({ type: "wallet" }),
+        body: JSON.stringify({ type: "wallet", room: roomId }),
       })
         .then((r) => r.json())
         .then((json) => {
@@ -174,7 +203,7 @@ export function RugRocketApp() {
     refresh();
     const id = window.setInterval(refresh, 20_000);
     return () => window.clearInterval(id);
-  }, [playerId, snapshot?.roundId, snapshot?.phase]);
+  }, [playerId, roomId, snapshot?.roundId, snapshot?.phase]);
 
   const me = useMemo(
     () => snapshot?.players.find((p) => p.id === playerId) ?? null,
@@ -203,7 +232,7 @@ export function RugRocketApp() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "same-origin",
-        body: JSON.stringify({ type, ...extra }),
+        body: JSON.stringify({ type, room: roomId, ...extra }),
       });
     try {
       if (!playerId) await join("demo", "you");
@@ -240,6 +269,80 @@ export function RugRocketApp() {
   const canRide = Boolean(playerId && me?.status === "riding");
   const maxBet = wallet ? wallet.balance.toFixed(2) : "0.00";
   const jackpot = (snapshot?.carryoverJackpot ?? 0) > 0;
+
+  function pulseHold(level: number) {
+    if (typeof navigator === "undefined" || typeof navigator.vibrate !== "function") return;
+    navigator.vibrate(Math.max(8, Math.min(28, Math.round(8 + level / 6))));
+  }
+
+  function releaseHold(canCash: boolean) {
+    if (!holdArmed.current) return;
+    holdArmed.current = false;
+    setHolding(false);
+    if (canCash) void act("cashout");
+  }
+
+  async function enterRoom(nextRoom: string) {
+    const normalized = normalizeRoomId(nextRoom);
+    if (!normalized) {
+      setError("Invalid room");
+      return;
+    }
+    const previous = roomRef.current;
+    setRoomsOpen(false);
+    setError(null);
+    roomRef.current = normalized;
+    setRoomId(normalized);
+    const url = new URL(window.location.href);
+    if (normalized === PUBLIC_ROOM) url.searchParams.delete("room");
+    else url.searchParams.set("room", normalized);
+    window.history.replaceState({}, "", url);
+    try {
+      await join("demo", "you", normalized);
+    } catch (error) {
+      roomRef.current = previous;
+      setRoomId(previous);
+      const back = new URL(window.location.href);
+      if (previous === PUBLIC_ROOM) back.searchParams.delete("room");
+      else back.searchParams.set("room", previous);
+      window.history.replaceState({}, "", back);
+      setError(error instanceof Error ? error.message : "Could not join room");
+    }
+  }
+
+  async function createRoom() {
+    setError(null);
+    try {
+      const res = await fetch("/api/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ type: "createRoom", room: roomId }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Could not create room");
+      await enterRoom(String(json.roomId));
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Could not create room");
+    }
+  }
+
+  async function copyInvite() {
+    const url = `${window.location.origin}/?room=${encodeURIComponent(roomId)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setInviteCopied(true);
+      window.setTimeout(() => setInviteCopied(false), 1600);
+    } catch {
+      setError(url);
+    }
+  }
+
+  useEffect(() => {
+    if (!holding || !holdToFly) return;
+    const id = window.setInterval(() => pulseHold(heat), 420);
+    return () => window.clearInterval(id);
+  }, [holding, holdToFly, heat]);
 
   return (
     <div
@@ -296,8 +399,10 @@ export function RugRocketApp() {
             {(snapshot?.pot ?? 0).toFixed(2)}
           </div>
           {jackpot && (
-            <div className="pill shrink-0 tabular text-[11px] font-semibold text-[#FFB020]">
-              Jackpot +{(snapshot?.carryoverJackpot ?? 0).toFixed(2)}
+            <div className="hidden shrink-0 sm:block">
+              <div className="pill tabular text-[11px] font-semibold text-[#FFB020]">
+                Jackpot +{(snapshot?.carryoverJackpot ?? 0).toFixed(2)}
+              </div>
             </div>
           )}
           <div className="pill shrink-0 tabular text-[11px] font-semibold text-white/80">
@@ -307,19 +412,30 @@ export function RugRocketApp() {
           </div>
           <button
             type="button"
+            className="pill shrink-0 text-[11px] font-semibold text-white/70"
+            onClick={() => setRoomsOpen(true)}
+          >
+            {roomId === PUBLIC_ROOM ? "Rooms" : roomId}
+          </button>
+          <button
+            type="button"
             className="pill shrink-0 text-[11px] font-semibold text-white/70 lg:hidden"
             onClick={() => setLobbyOpen(true)}
           >
             Lobby
           </button>
-          <StatusBadge er={er} accent={theme.accent} />
-          <button
-            type="button"
-            className="pill hidden shrink-0 text-[11px] font-semibold text-white/70 sm:inline-flex"
-            onClick={() => setProofOpen(true)}
-          >
-            Verify
-          </button>
+          <div className="hidden shrink-0 md:block">
+            <StatusBadge er={er} accent={theme.accent} />
+          </div>
+          <div className="hidden shrink-0 sm:block">
+            <button
+              type="button"
+              className="pill text-[11px] font-semibold text-white/70"
+              onClick={() => setProofOpen(true)}
+            >
+              Verify
+            </button>
+          </div>
         </div>
       </header>
 
@@ -342,7 +458,28 @@ export function RugRocketApp() {
           </div>
           <div className="relative min-h-0 flex-1">
             <GameCanvas snapshot={visibleSnapshot} selfId={playerId} theme={theme} />
-            {jackpot && (snapshot?.phase === "betting" || snapshot?.phase === "flying") && (
+            {snapshot?.topWhale && (
+              <div className="pointer-events-none absolute right-2 top-11 z-10">
+                <div className="rounded-full border border-white/10 bg-black/45 px-2 py-0.5 text-[10px] font-semibold text-white/80 backdrop-blur-md">
+                  🐋 Top Whale · {snapshot.topWhale.bet.toFixed(2)} SOL · {snapshot.topWhale.riding ? "IN" : "SET"}
+                </div>
+              </div>
+            )}
+            {snapshot?.shakeout && snapshot.phase === "flying" && (
+              <div className="pointer-events-none absolute inset-x-0 top-2 z-10 flex justify-center">
+                <div className="shakeout-flash rounded-full border border-[#FF3B5C]/60 bg-[#2a0710]/75 px-3 py-1 text-[11px] font-bold tracking-[0.16em] text-[#FF8A9A] shadow-[0_0_24px_rgba(255,59,92,0.35)]">
+                  SHAKEOUT!
+                </div>
+              </div>
+            )}
+            {snapshot?.whaleDump && snapshot.phase === "flying" && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center px-3">
+                <div className="rounded-full border border-[#FFB020]/50 bg-[#1a1204]/80 px-3 py-1 text-[11px] font-bold tracking-[0.08em] text-[#FFB020]">
+                  🐋 WHALE DUMPED @ {snapshot.whaleDump.multiplier.toFixed(2)}x
+                </div>
+              </div>
+            )}
+            {jackpot && (snapshot?.phase === "betting" || snapshot?.phase === "flying") && !snapshot?.shakeout && (
               <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center px-3">
                 <div className="rounded-full border border-[#FFB020]/50 bg-[#1a1204]/70 px-4 py-1.5 text-center text-[11px] font-semibold tracking-[0.08em] text-[#FFB020] shadow-[0_0_24px_rgba(255,176,32,0.28)] backdrop-blur-md">
                   Jackpot flight · +{(snapshot?.carryoverJackpot ?? 0).toFixed(2)} SOL rollover
@@ -385,8 +522,28 @@ export function RugRocketApp() {
                 <span className="mx-1.5 text-white/25">·</span>
                 <span className="tabular text-white/80">Chart {formatMult(snapshot?.multiplier ?? 1)}</span>
               </div>
-              <div className="hidden font-display tabular text-2xl font-bold leading-none lg:block" style={{ color: theme.accent }}>
-                {formatMult(personal)}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  aria-pressed={holdToFly}
+                  className="pill px-2 py-1 text-[10px] font-semibold text-white/70"
+                  onClick={() => {
+                    setHoldToFly((value) => {
+                      const next = !value;
+                      window.localStorage.setItem(HOLD_STORAGE_KEY, next ? "1" : "0");
+                      if (!next) {
+                        holdArmed.current = false;
+                        setHolding(false);
+                      }
+                      return next;
+                    });
+                  }}
+                >
+                  Hold-to-Fly {holdToFly ? "on" : "off"}
+                </button>
+                <div className="hidden font-display tabular text-2xl font-bold leading-none lg:block" style={{ color: theme.accent }}>
+                  {formatMult(personal)}
+                </div>
               </div>
             </div>
 
@@ -451,13 +608,37 @@ export function RugRocketApp() {
               <div className="mt-2 grid grid-cols-[1fr_108px] gap-2">
                 <button
                   disabled={!canRide}
-                  onClick={() => act("cashout")}
-                  className="btn-cta btn-cash py-3 text-[15px]"
+                  onClick={() => {
+                    if (!holdToFly) void act("cashout");
+                  }}
+                  onPointerDown={(event) => {
+                    if (!holdToFly || !canRide) return;
+                    event.preventDefault();
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    holdArmed.current = true;
+                    setHolding(true);
+                    pulseHold(heat);
+                  }}
+                  onPointerUp={() => releaseHold(canRide)}
+                  onPointerCancel={() => releaseHold(canRide)}
+                  onLostPointerCapture={() => releaseHold(canRide)}
+                  className={`btn-cta btn-cash py-3 text-[13px] sm:text-[15px] ${holdToFly ? "touch-none select-none" : ""}`}
                 >
-                  Cash out
-                  <span className="tabular ml-1.5 text-[13px] font-semibold opacity-80">
-                    {formatMult(personal)}
-                  </span>
+                  {holdToFly ? (
+                    <span className="flex flex-col items-center leading-tight">
+                      <span>HOLD TO FLY</span>
+                      <span className="text-[10px] font-semibold tracking-[0.08em] opacity-80">
+                        RELEASE TO EJECT · {formatMult(personal)}
+                      </span>
+                    </span>
+                  ) : (
+                    <>
+                      Cash out
+                      <span className="tabular ml-1.5 text-[13px] font-semibold opacity-80">
+                        {formatMult(personal)}
+                      </span>
+                    </>
+                  )}
                 </button>
                 <button
                   disabled={!canRide}
@@ -517,6 +698,46 @@ export function RugRocketApp() {
           </div>
         </aside>
       </main>
+
+      {roomsOpen && (
+        <div className="fixed inset-0 z-40 flex items-end bg-black/55 p-3 sm:items-center sm:justify-center">
+          <div className="glass-panel w-full max-w-sm rounded-[22px] p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-semibold">Squad rooms</h2>
+              <button type="button" className="text-xs font-semibold text-white/60" onClick={() => setRoomsOpen(false)}>
+                Close
+              </button>
+            </div>
+            <p className="text-xs text-white/55">
+              {roomId === PUBLIC_ROOM ? "Public lobby" : `Private room ${roomId}`}
+            </p>
+            <div className="mt-3 grid gap-2">
+              <button type="button" className="chip py-2 text-[12px] font-semibold" onClick={() => void enterRoom(PUBLIC_ROOM)}>
+                Stay in PUBLIC
+              </button>
+              <button type="button" className="btn-cta btn-bet py-2 text-[13px]" onClick={() => void createRoom()}>
+                Create private squad
+              </button>
+              {roomId !== PUBLIC_ROOM && (
+                <button type="button" className="chip py-2 text-[12px] font-semibold" onClick={() => void copyInvite()}>
+                  {inviteCopied ? "Invite link copied" : "Copy invite link"}
+                </button>
+              )}
+              <div className="flex gap-2">
+                <input
+                  value={roomCode}
+                  onChange={(event) => setRoomCode(event.target.value.toUpperCase())}
+                  placeholder="RUG-7K2M"
+                  className="min-w-0 flex-1 rounded-2xl border border-white/[0.08] bg-black/25 px-3 py-2 text-sm font-semibold outline-none"
+                />
+                <button type="button" className="chip px-3 text-[12px] font-semibold" onClick={() => void enterRoom(roomCode)}>
+                  Join
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {lobbyOpen && (
         <div className="fixed inset-0 z-40 flex items-end bg-black/55 p-3 lg:hidden">
@@ -690,7 +911,7 @@ function RoundResultCard({
 
 function StatusBadge({ er, accent }: { er: { ms: number | null; ok: boolean }; accent: string }) {
   return (
-    <div className="pill hidden shrink-0 text-[10px] font-semibold md:inline-flex" style={{ color: accent }}>
+    <div className="pill shrink-0 text-[10px] font-semibold" style={{ color: accent }}>
       ER {er.ok ? "live" : "ping"} · {er.ms != null ? `${er.ms}ms` : "—"}
     </div>
   );

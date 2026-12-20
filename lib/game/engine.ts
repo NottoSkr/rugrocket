@@ -14,6 +14,8 @@ import {
   survivorWeight,
   toCents,
 } from "./payout";
+import { MAX_PRIVATE_ROOMS, PUBLIC_ROOM, ROOM_IDLE_MS, normalizeRoomId } from "./rooms";
+import { scheduleShakeouts } from "./shakeout";
 import { dropOrphanSessions, dropSessionsForPlayers } from "./session";
 import type {
   GameSnapshot,
@@ -22,6 +24,8 @@ import type {
   Phase,
   PlayerWallet,
   VrfProof,
+  WhaleDump,
+  WhaleSeat,
 } from "./types";
 
 const BETTING_MS = 10_000;
@@ -62,6 +66,7 @@ interface RoundState {
 }
 
 class GameEngine {
+  readonly roomId: string;
   private players = new Map<string, InternalPlayer>();
   private history: HistoryItem[] = [];
   private proof: VrfProof | null = null;
@@ -71,8 +76,12 @@ class GameEngine {
   private timer: ReturnType<typeof setInterval> | null = null;
   private listeners = new Set<(snap: GameSnapshot) => void>();
   private lastPruneAt = 0;
+  private lastHumanAt = Date.now();
+  private shakeouts: Array<{ start: number; end: number }> = [];
+  private whaleDump: WhaleDump | null = null;
 
-  constructor() {
+  constructor(roomId = PUBLIC_ROOM) {
+    this.roomId = roomId;
     this.round = this.freshRound(1, Date.now());
     this.spawnBots();
     this.start();
@@ -113,9 +122,50 @@ class GameEngine {
     return this.players.has(id);
   }
 
+  humanCount() {
+    let count = 0;
+    for (const player of this.players.values()) {
+      if (!player.bot) count += 1;
+    }
+    return count;
+  }
+
+  isFull() {
+    return this.players.size >= MAX_PLAYERS;
+  }
+
+  idleSince() {
+    return this.lastHumanAt;
+  }
+
   touch(id: string) {
     const player = this.players.get(id);
-    if (player && !player.bot) player.lastSeen = Date.now();
+    if (player && !player.bot) {
+      player.lastSeen = Date.now();
+      this.lastHumanAt = player.lastSeen;
+    }
+  }
+
+  playerBusy(id: string) {
+    const player = this.players.get(id);
+    return Boolean(player && (player.status === "betting" || player.status === "riding"));
+  }
+
+  takePlayer(id: string): InternalPlayer | null {
+    const player = this.players.get(id);
+    if (!player || player.bot) return null;
+    this.players.delete(id);
+    this.emit();
+    return player;
+  }
+
+  admitPlayer(player: InternalPlayer) {
+    if (this.players.size >= MAX_PLAYERS) throw new Error("Lobby is full");
+    player.lastSeen = Date.now();
+    this.lastHumanAt = player.lastSeen;
+    this.players.set(player.id, player);
+    this.emit();
+    return this.walletOf(player);
   }
 
   pruneStale(): string[] {
@@ -133,7 +183,7 @@ class GameEngine {
       dropSessionsForPlayers(removed);
       this.emit();
     }
-    dropOrphanSessions((id) => this.players.has(id));
+    dropOrphanSessions((id) => playerIsLive(id));
     return removed;
   }
 
@@ -149,6 +199,7 @@ class GameEngine {
       player.mode = mode;
     }
     player.lastSeen = Date.now();
+    this.lastHumanAt = player.lastSeen;
     this.emit();
     return this.walletOf(player);
   }
@@ -193,6 +244,7 @@ class GameEngine {
       throw new Error("Too late — DEV DUMPED");
     }
     this.lockCashout(player, personal);
+    this.noteWhaleDump(player, personal);
     this.emit();
     return this.walletOf(player);
   }
@@ -217,6 +269,7 @@ class GameEngine {
       this.round.phase === "betting" ? Math.max(0, this.round.phaseEndsAt - now) : 0;
     return {
       serverTime: now,
+      roomId: this.roomId,
       roundId: this.round.roundId,
       phase: this.round.phase,
       phaseEndsAt: this.round.phase === "flying" ? null : this.round.phaseEndsAt,
@@ -233,6 +286,9 @@ class GameEngine {
       survivorCount: [...this.players.values()].filter((player) => player.status === "cashed").length,
       riderCount: [...this.players.values()].filter((player) => player.bet > 0).length,
       lobbyCapacity: LOBBY_CAPACITY,
+      shakeout: this.shakeoutLive(now),
+      topWhale: this.topWhale(),
+      whaleDump: this.whaleDump && now - this.whaleDump.at < 2400 ? this.whaleDump : null,
     };
   }
 
@@ -252,6 +308,8 @@ class GameEngine {
       player.status = "idle";
     }
     this.proof = null;
+    this.shakeouts = [];
+    this.whaleDump = null;
     this.scheduleBots();
   }
 
@@ -262,6 +320,7 @@ class GameEngine {
       if (now >= this.round.phaseEndsAt) this.launch(now);
     } else if (this.round.phase === "flying") {
       this.runBots(now);
+      this.panicBotsOnShakeout(now);
       this.checkBlowouts();
       if (this.round.crashAt && now >= this.round.crashAt) this.crash(now);
     } else if (this.round.phase === "crashed" && now >= this.round.phaseEndsAt) {
@@ -282,6 +341,8 @@ class GameEngine {
     this.round.flightStartedAt = now;
     this.round.crashAt = now + timeToCrashMs(this.round.crashPoint);
     this.round.phaseEndsAt = this.round.crashAt;
+    this.shakeouts = scheduleShakeouts(now, this.round.crashAt);
+    this.whaleDump = null;
   }
 
   private crash(now: number) {
@@ -345,6 +406,7 @@ class GameEngine {
         const personal = personalMultiplier(chart, player.boost);
         if (player.cashTarget && personal >= player.cashTarget && personal < this.round.crashPoint) {
           this.lockCashout(player, personal);
+          this.noteWhaleDump(player, personal);
         }
       }
     }
@@ -452,6 +514,46 @@ class GameEngine {
         sharePct: 0,
       };
     }
+  }
+
+  private shakeoutLive(now: number) {
+    return this.round.phase === "flying" && this.shakeouts.some((shake) => now >= shake.start && now < shake.end);
+  }
+
+  private panicBotsOnShakeout(now: number) {
+    if (!this.botsEnabled || !this.shakeoutLive(now)) return;
+    for (const player of this.players.values()) {
+      if (!player.bot || player.status !== "riding" || player.cashTarget == null) continue;
+      if (player.ejectAt === -1) continue;
+      if (Math.random() > 0.012) continue;
+      const personal = personalMultiplier(this.currentChart(), player.boost);
+      if (personal >= this.round.crashPoint) continue;
+      player.ejectAt = -1;
+      this.lockCashout(player, personal);
+      this.noteWhaleDump(player, personal);
+    }
+  }
+
+  private topWhales(): InternalPlayer[] {
+    return [...this.players.values()]
+      .filter((player) => player.bet > 0 && (player.status === "betting" || player.status === "riding"))
+      .sort((a, b) => b.bet - a.bet || a.id.localeCompare(b.id))
+      .slice(0, 3);
+  }
+
+  private topWhale(): WhaleSeat | null {
+    const whale = this.topWhales()[0];
+    if (!whale) return null;
+    return { handle: whale.handle, bet: whale.bet, riding: whale.status === "riding" };
+  }
+
+  private noteWhaleDump(player: InternalPlayer, multiplier: number) {
+    const ranked = [...this.players.values()]
+      .filter((entry) => entry.bet > 0 && (entry.status === "betting" || entry.status === "riding" || entry.id === player.id))
+      .sort((a, b) => b.bet - a.bet || a.id.localeCompare(b.id))
+      .slice(0, 3);
+    if (!ranked.some((entry) => entry.id === player.id)) return;
+    this.whaleDump = { handle: player.handle, multiplier, at: Date.now() };
   }
 
   private currentChart() {
@@ -575,19 +677,97 @@ function derivationText(randomness: Uint8Array, crashPoint: number) {
   return `crash = f(vrf[0..8]=${head}) → ${crashPoint.toFixed(2)}x · 1% house edge · insta-rug when sample % 33 == 0`;
 }
 
-const globalKey = "__rugRocketEngine__";
-const versionKey = "__rugRocketEngineVersion__";
-const ENGINE_VERSION = 4;
+interface RoomRecord {
+  engine: GameEngine;
+  createdAt: number;
+}
 
-export function getEngine(): GameEngine {
+const roomsKey = "__rugRocketRooms__";
+const versionKey = "__rugRocketEngineVersion__";
+const ENGINE_VERSION = 6;
+
+function roomMap(): Map<string, RoomRecord> {
   const g = globalThis as typeof globalThis & {
-    [globalKey]?: GameEngine;
+    [roomsKey]?: Map<string, RoomRecord>;
     [versionKey]?: number;
   };
-  if (!g[globalKey] || g[versionKey] !== ENGINE_VERSION) {
-    g[globalKey]?.stop();
-    g[globalKey] = new GameEngine();
+  if (!g[roomsKey] || g[versionKey] !== ENGINE_VERSION) {
+    if (g[roomsKey]) {
+      for (const room of g[roomsKey].values()) room.engine.stop();
+    }
+    g[roomsKey] = new Map();
     g[versionKey] = ENGINE_VERSION;
   }
-  return g[globalKey];
+  if (!g[roomsKey].has(PUBLIC_ROOM)) {
+    g[roomsKey].set(PUBLIC_ROOM, { engine: new GameEngine(PUBLIC_ROOM), createdAt: Date.now() });
+  }
+  return g[roomsKey];
+}
+
+export function evictIdleRooms(now = Date.now()) {
+  const rooms = roomMap();
+  for (const [roomId, room] of rooms) {
+    if (roomId === PUBLIC_ROOM) continue;
+    room.engine.pruneStale();
+    if (room.engine.humanCount() === 0 && now - Math.max(room.createdAt, room.engine.idleSince()) >= ROOM_IDLE_MS) {
+      room.engine.stop();
+      rooms.delete(roomId);
+    }
+  }
+}
+
+export function getEngine(roomId = PUBLIC_ROOM): GameEngine {
+  const normalized = normalizeRoomId(roomId);
+  if (!normalized) throw new Error("Invalid room");
+  evictIdleRooms();
+  const rooms = roomMap();
+  const existing = rooms.get(normalized);
+  if (!existing) throw new Error("Room not found");
+  return existing.engine;
+}
+
+export function createPrivateRoom(): string {
+  evictIdleRooms();
+  const rooms = roomMap();
+  let privateCount = 0;
+  for (const roomId of rooms.keys()) {
+    if (roomId !== PUBLIC_ROOM) privateCount += 1;
+  }
+  if (privateCount >= MAX_PRIVATE_ROOMS) throw new Error("Private rooms are full");
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const bytes = randomBytes(4);
+    const code = `RUG-${Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join("")}`;
+    if (!normalizeRoomId(code) || rooms.has(code)) continue;
+    rooms.set(code, { engine: new GameEngine(code), createdAt: Date.now() });
+    return code;
+  }
+  throw new Error("Could not create room");
+}
+
+export function findPlayerRoom(playerId: string): GameEngine | null {
+  for (const room of roomMap().values()) {
+    if (room.engine.hasPlayer(playerId)) return room.engine;
+  }
+  return null;
+}
+
+export function playerIsLive(playerId: string) {
+  return findPlayerRoom(playerId) != null;
+}
+
+export function movePlayerToRoom(playerId: string, roomId: string) {
+  const target = getEngine(roomId);
+  const current = findPlayerRoom(playerId);
+  if (!current) return null;
+  if (current.roomId === target.roomId) {
+    current.touch(playerId);
+    return target;
+  }
+  if (current.playerBusy(playerId)) throw new Error("Finish this round before switching rooms");
+  if (target.isFull()) throw new Error("Lobby is full");
+  const player = current.takePlayer(playerId);
+  if (!player) return null;
+  target.admitPlayer(player);
+  return target;
 }

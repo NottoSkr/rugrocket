@@ -44,8 +44,21 @@ export interface VrfProof {
   queue: string;
 }
 
+export interface WhaleSeat {
+  handle: string;
+  bet: number;
+  riding: boolean;
+}
+
+export interface WhaleDump {
+  handle: string;
+  multiplier: number;
+  at: number;
+}
+
 export interface GameSnapshot {
   serverTime: number;
+  roomId: string;
   roundId: number;
   phase: Phase;
   phaseEndsAt: number | null;
@@ -62,6 +75,9 @@ export interface GameSnapshot {
   survivorCount: number;
   riderCount: number;
   lobbyCapacity: number;
+  shakeout: boolean;
+  topWhale: WhaleSeat | null;
+  whaleDump: WhaleDump | null;
 }
 
 export interface PlayerWallet {

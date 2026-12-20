@@ -155,3 +155,17 @@ body {
 .wallet-adapter-button:not([disabled]):hover {
   background: rgba(255, 255, 255, 0.08) !important;
 }
+
+.shakeout-flash {
+  animation: shakeout-flicker 180ms steps(2, end) infinite;
+}
+
+@keyframes shakeout-flicker {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}

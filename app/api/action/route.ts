@@ -1,5 +1,12 @@
 import { randomBytes } from "crypto";
-import { getEngine } from "@/lib/game/engine";
+import {
+  createPrivateRoom,
+  findPlayerRoom,
+  getEngine,
+  movePlayerToRoom,
+  playerIsLive,
+} from "@/lib/game/engine";
+import { PUBLIC_ROOM, normalizeRoomId } from "@/lib/game/rooms";
 import {
   MAX_COOKIELESS_SEATS,
   MAX_SEATS_PER_CLIENT,
@@ -27,8 +34,14 @@ function jsonWithCookies(body: unknown, status: number, cookies: Array<string | 
   return appendCookies(Response.json(body, { status }), cookies);
 }
 
+function roomFromBody(raw: unknown) {
+  if (raw == null || raw === "") return PUBLIC_ROOM;
+  const roomId = normalizeRoomId(raw);
+  if (!roomId) throw new Error("Invalid room");
+  return roomId;
+}
+
 export async function POST(request: Request) {
-  const engine = getEngine();
   const client = ensureClient(request);
   const clientKey = requestClientKey(request);
   const peerKey = requestPeerKey(request);
@@ -39,25 +52,40 @@ export async function POST(request: Request) {
       handle?: string;
       amount?: number;
       mode?: "demo" | "wallet";
+      room?: string;
     };
-
-    engine.pruneStale();
 
     if (!allowClientAction(clientKey, peerKey, cookieless)) {
       return jsonWithCookies({ error: "Too many actions from this browser" }, 429, [client.setCookie]);
     }
 
+    if (body.type === "createRoom") {
+      if (body.room != null && body.room !== "" && !normalizeRoomId(body.room)) {
+        return jsonWithCookies({ error: "Invalid room" }, 400, [client.setCookie]);
+      }
+      if (!allowNewSession(clientKey, peerKey, cookieless)) {
+        return jsonWithCookies({ error: "Too many new lobby sessions" }, 429, [client.setCookie]);
+      }
+      const created = createPrivateRoom();
+      return jsonWithCookies({ ok: true, roomId: created }, 200, [client.setCookie]);
+    }
+
+    const roomId = roomFromBody(body.room);
+    const engine = getEngine(roomId);
+    engine.pruneStale();
+
     if (body.type === "join") {
       const sessionToken = readSessionToken(request);
       const existingId = playerForSession(sessionToken);
-      if (existingId && engine.hasPlayer(existingId)) {
-        const wallet = engine.ensurePlayer(
+      if (existingId && playerIsLive(existingId)) {
+        const moved = movePlayerToRoom(existingId, roomId) ?? engine;
+        const wallet = moved.ensurePlayer(
           existingId,
           String(body.handle || "anon").slice(0, 18),
           body.mode === "wallet" ? "wallet" : "demo",
         );
         return jsonWithCookies(
-          { ok: true, wallet, snapshot: engine.snapshot() },
+          { ok: true, wallet, snapshot: moved.snapshot() },
           200,
           [client.setCookie],
         );
@@ -65,10 +93,11 @@ export async function POST(request: Request) {
 
       const seatKey = clientSeatKey(client.clientId);
       if (!cookieless) {
-        const owned = seatsForClient(seatKey).filter((id) => engine.hasPlayer(id));
+        const owned = seatsForClient(seatKey).filter((id) => playerIsLive(id));
         if (owned.length >= MAX_SEATS_PER_CLIENT) {
           const resumeId = owned[0];
-          const wallet = engine.ensurePlayer(
+          const moved = movePlayerToRoom(resumeId, roomId) ?? engine;
+          const wallet = moved.ensurePlayer(
             resumeId,
             String(body.handle || "anon").slice(0, 18),
             body.mode === "wallet" ? "wallet" : "demo",
@@ -76,14 +105,14 @@ export async function POST(request: Request) {
           const token = createSession(resumeId, seatKey);
           bindClientSeat(peerKey, resumeId);
           return jsonWithCookies(
-            { ok: true, wallet, snapshot: engine.snapshot() },
+            { ok: true, wallet, snapshot: moved.snapshot() },
             200,
             [client.setCookie, sessionCookie(token, requestIsSecure(request))],
           );
         }
       }
 
-      const peerSeats = seatsForClient(peerKey).filter((id) => engine.hasPlayer(id));
+      const peerSeats = seatsForClient(peerKey).filter((id) => playerIsLive(id));
       if (
         peerSeats.length >= MAX_SEATS_PER_CLIENT ||
         (cookieless && cookielessSeatCount() >= MAX_COOKIELESS_SEATS)
@@ -113,7 +142,8 @@ export async function POST(request: Request) {
     }
 
     const playerId = playerForSession(readSessionToken(request));
-    if (!playerId || !engine.hasPlayer(playerId)) {
+    const seated = playerId ? findPlayerRoom(playerId) : null;
+    if (!playerId || !seated || seated.roomId !== engine.roomId) {
       if (body.type === "wallet") {
         return jsonWithCookies(
           { ok: true, wallet: null, snapshot: engine.snapshot() },
@@ -123,10 +153,10 @@ export async function POST(request: Request) {
       }
       return jsonWithCookies({ error: "Join the lobby first" }, 401, [client.setCookie]);
     }
-    engine.touch(playerId);
+    seated.touch(playerId);
 
     if (body.type === "bet") {
-      const wallet = engine.placeBet(playerId, Number(body.amount));
+      const wallet = seated.placeBet(playerId, Number(body.amount));
       return jsonWithCookies(
         { ok: true, wallet, snapshot: engine.snapshot() },
         200,
@@ -135,13 +165,13 @@ export async function POST(request: Request) {
     }
 
     if (body.type === "boost") {
-      const result = engine.toggleBoost(playerId);
+      const result = seated.toggleBoost(playerId);
       return jsonWithCookies(
         {
           ok: true,
           ...result,
-          wallet: engine.wallet(playerId),
-          snapshot: engine.snapshot(),
+          wallet: seated.wallet(playerId),
+          snapshot: seated.snapshot(),
         },
         200,
         [client.setCookie],
@@ -149,7 +179,7 @@ export async function POST(request: Request) {
     }
 
     if (body.type === "cashout") {
-      const wallet = engine.cashOut(playerId);
+      const wallet = seated.cashOut(playerId);
       return jsonWithCookies(
         { ok: true, wallet, snapshot: engine.snapshot() },
         200,
@@ -159,7 +189,7 @@ export async function POST(request: Request) {
 
     if (body.type === "wallet") {
       return jsonWithCookies(
-        { ok: true, wallet: engine.wallet(playerId), snapshot: engine.snapshot() },
+        { ok: true, wallet: seated.wallet(playerId), snapshot: seated.snapshot() },
         200,
         [client.setCookie],
       );
@@ -168,7 +198,7 @@ export async function POST(request: Request) {
     return jsonWithCookies({ error: "Unknown action" }, 400, [client.setCookie]);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Action failed";
-    const status = message === "Lobby is full" ? 429 : 400;
+    const status = message === "Lobby is full" ? 429 : message === "Room not found" ? 404 : 400;
     return jsonWithCookies({ error: message }, status, [client.setCookie]);
   }
 }

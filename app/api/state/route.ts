@@ -1,11 +1,22 @@
 import { getEngine } from "@/lib/game/engine";
+import { PUBLIC_ROOM, normalizeRoomId } from "@/lib/game/rooms";
 import { appendCookies, ensureClient } from "@/lib/game/session";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  const engine = getEngine();
-  engine.pruneStale();
   const client = ensureClient(request);
-  return appendCookies(Response.json(engine.snapshot()), [client.setCookie]);
+  const requested = new URL(request.url).searchParams.get("room");
+  const roomId = requested ? normalizeRoomId(requested) : PUBLIC_ROOM;
+  if (!roomId) {
+    return appendCookies(Response.json({ error: "Invalid room" }, { status: 400 }), [client.setCookie]);
+  }
+  try {
+    const engine = getEngine(roomId);
+    engine.pruneStale();
+    return appendCookies(Response.json(engine.snapshot()), [client.setCookie]);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Room not found";
+    return appendCookies(Response.json({ error: message }, { status: 404 }), [client.setCookie]);
+  }
 }
