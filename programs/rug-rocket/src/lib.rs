@@ -29,6 +29,10 @@ pub const STATUS_CRASHED: u8 = 2;
 pub const STATUS_SETTLED: u8 = 3;
 
 const PROGRAM_IDENTITY: Pubkey = program_identity_pubkey(&crate::ID);
+/// Seconds after the betting deadline before a stalled round can refund escrow.
+pub const VRF_TIMEOUT_SECS: i64 = 90;
+/// Seconds after flight start before an uncrashed round can refund escrow.
+pub const FLIGHT_TIMEOUT_SECS: i64 = 240;
 
 #[ephemeral]
 #[program]
@@ -36,6 +40,10 @@ pub mod rug_rocket {
     use super::*;
 
     pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        require!(
+            ctx.accounts.program_data.upgrade_authority_address == Some(ctx.accounts.authority.key()),
+            RugError::Unauthorized
+        );
         let config = &mut ctx.accounts.config;
         config.authority = ctx.accounts.authority.key();
         config.next_round_id = 1;
@@ -137,6 +145,7 @@ pub mod rug_rocket {
     /// Escrow SOL into the vault. Runs on the base layer before delegation.
     pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
         require!(amount > 0, RugError::InvalidAmount);
+        require!(!ctx.accounts.player_bet.settled, RugError::AlreadyResolved);
         require!(
             ctx.accounts.round.status == STATUS_BETTING,
             RugError::BadRoundStatus
@@ -168,6 +177,7 @@ pub mod rug_rocket {
 
         let bet = &mut ctx.accounts.player_bet;
         require_keys_eq!(bet.player, ctx.accounts.player.key(), RugError::Unauthorized);
+        require!(!bet.settled, RugError::AlreadyResolved);
         require!(!bet.joined, RugError::AlreadyJoined);
         require!(bet.escrowed >= amount, RugError::InsufficientEscrow);
 
@@ -314,6 +324,56 @@ pub mod rug_rocket {
         Ok(())
     }
 
+    /// Return escrow that is not locked in a live bet.
+    /// Unjoined deposits, excess above the joined stake, and bets stuck in a
+    /// stalled round (VRF never arrives, flight never starts, or crash never
+    /// lands) can be reclaimed by the player. A finished round still settles
+    /// through `settle_payout`.
+    pub fn refund_escrow(ctx: Context<RefundEscrow>) -> Result<()> {
+        let round = &ctx.accounts.round;
+        let bet = &mut ctx.accounts.player_bet;
+        require!(!bet.settled, RugError::AlreadyResolved);
+        require_keys_eq!(bet.player, ctx.accounts.player.key(), RugError::Unauthorized);
+
+        let now = Clock::get()?.unix_timestamp;
+        let stalled = match round.status {
+            STATUS_BETTING => now > round.betting_ends_at.saturating_add(VRF_TIMEOUT_SECS),
+            STATUS_FLYING => {
+                now > round
+                    .flight_started_at
+                    .saturating_add(FLIGHT_TIMEOUT_SECS)
+            }
+            _ => false,
+        };
+
+        let refund = if !bet.joined || stalled {
+            bet.escrowed
+        } else if round.status == STATUS_CRASHED || round.status == STATUS_SETTLED {
+            bet.escrowed.saturating_sub(bet.amount)
+        } else {
+            bet.escrowed.saturating_sub(bet.amount)
+        };
+        require!(refund > 0, RugError::NothingToRefund);
+
+        let vault_info = ctx.accounts.vault.to_account_info();
+        let player_info = ctx.accounts.player.to_account_info();
+        require!(vault_info.lamports() >= refund, RugError::InsufficientEscrow);
+        **vault_info.try_borrow_mut_lamports()? -= refund;
+        **player_info.try_borrow_mut_lamports()? += refund;
+
+        bet.escrowed = bet.escrowed.saturating_sub(refund);
+        if stalled {
+            bet.amount = 0;
+            bet.joined = false;
+            bet.settled = true;
+            bet.rugged = false;
+        } else if !bet.joined && round.status != STATUS_BETTING {
+            bet.settled = true;
+        }
+        msg!("refund_escrow player={} amount={}", bet.player, refund);
+        Ok(())
+    }
+
     /// Delegate the Round PDA to a MagicBlock ER validator.
     pub fn delegate_round(ctx: Context<DelegateRound>, round_id: u64) -> Result<()> {
         let round_id_bytes = round_id.to_le_bytes();
@@ -420,6 +480,10 @@ pub struct Initialize<'info> {
         bump
     )]
     pub vault: UncheckedAccount<'info>,
+    #[account(constraint = program.programdata_address()? == Some(program_data.key()))]
+    pub program: Program<'info, crate::program::RugRocket>,
+    #[account(constraint = program_data.upgrade_authority_address == Some(authority.key()))]
+    pub program_data: Account<'info, ProgramData>,
     pub system_program: Program<'info, System>,
 }
 
@@ -581,6 +645,23 @@ pub struct SettlePayout<'info> {
     pub vault: UncheckedAccount<'info>,
 }
 
+#[derive(Accounts)]
+pub struct RefundEscrow<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+    #[account(seeds = [ROUND_SEED, round.round_id.to_le_bytes().as_ref()], bump = round.bump)]
+    pub round: Account<'info, Round>,
+    #[account(
+        mut,
+        seeds = [BET_SEED, round.key().as_ref(), player.key().as_ref()],
+        bump = player_bet.bump
+    )]
+    pub player_bet: Account<'info, PlayerBet>,
+    /// CHECK: vault PDA
+    #[account(mut, seeds = [VAULT_SEED], bump)]
+    pub vault: UncheckedAccount<'info>,
+}
+
 #[delegate]
 #[derive(Accounts)]
 pub struct DelegateRound<'info> {
@@ -696,4 +777,6 @@ pub enum RugError {
     PersonalBlowout,
     #[msg("Crash point has not been reached")]
     CrashTooEarly,
+    #[msg("No escrow is available to refund")]
+    NothingToRefund,
 }

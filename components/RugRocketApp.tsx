@@ -27,21 +27,19 @@ export function RugRocketApp() {
   const [er, setEr] = useState<{ ms: number | null; ok: boolean }>({ ms: null, ok: false });
   const [now, setNow] = useState(Date.now());
 
-  const join = useCallback(
-    async (mode: "demo" | "wallet", handle: string, id: string) => {
-      const res = await fetch("/api/action", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: "join", playerId: id, handle, mode }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Join failed");
-      setWallet(json.wallet);
-      setSnapshot(json.snapshot);
-      setPlayerId(id);
-    },
-    [],
-  );
+  const join = useCallback(async (mode: "demo" | "wallet", handle: string) => {
+    const res = await fetch("/api/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ type: "join", handle, mode }),
+    });
+    const json = await res.json();
+    if (!res.ok) throw new Error(json.error || "Join failed");
+    setWallet(json.wallet);
+    setSnapshot(json.snapshot);
+    setPlayerId(json.wallet?.id ?? null);
+  }, []);
 
   useEffect(() => {
     const id = window.setInterval(() => setNow(Date.now()), 50);
@@ -88,7 +86,7 @@ export function RugRocketApp() {
   }, [snapshot?.proof?.roundId, snapshot?.proof?.hash]);
 
   useEffect(() => {
-    if (snapshot?.phase !== "crashed" || !snapshot.proof) return;
+    if (!playerId || snapshot?.phase !== "crashed" || !snapshot.proof) return;
     if (openedProofRound.current === snapshot.roundId) return;
     const roundId = snapshot.roundId;
     const id = window.setTimeout(() => {
@@ -96,7 +94,7 @@ export function RugRocketApp() {
       setProofOpen(true);
     }, 1200);
     return () => window.clearTimeout(id);
-  }, [snapshot?.phase, snapshot?.roundId, snapshot?.proof?.roundId]);
+  }, [playerId, snapshot?.phase, snapshot?.roundId, snapshot?.proof?.roundId]);
 
   useEffect(() => {
     if (!publicKey) {
@@ -118,17 +116,40 @@ export function RugRocketApp() {
   }, [connection, publicKey]);
 
   useEffect(() => {
-    if (!playerId) return;
     fetch("/api/action", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ type: "wallet", playerId }),
+      credentials: "same-origin",
+      body: JSON.stringify({ type: "wallet" }),
     })
       .then((r) => r.json())
       .then((json) => {
-        if (json.wallet) setWallet(json.wallet);
+        if (json.wallet) {
+          setWallet(json.wallet);
+          setPlayerId(json.wallet.id);
+        }
       })
       .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!playerId) return;
+    const refresh = () => {
+      fetch("/api/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ type: "wallet" }),
+      })
+        .then((r) => r.json())
+        .then((json) => {
+          if (json.wallet) setWallet(json.wallet);
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    const id = window.setInterval(refresh, 20_000);
+    return () => window.clearInterval(id);
   }, [playerId, snapshot?.roundId, snapshot?.phase]);
 
   const me = useMemo(
@@ -152,7 +173,8 @@ export function RugRocketApp() {
     const res = await fetch("/api/action", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ type, playerId, ...extra }),
+      credentials: "same-origin",
+      body: JSON.stringify({ type, ...extra }),
     });
     const json = await res.json();
     if (!res.ok) {
@@ -164,15 +186,12 @@ export function RugRocketApp() {
   }
 
   async function startDemo() {
-    const id = localStorage.getItem("rug-rocket-id") || crypto.randomUUID();
-    localStorage.setItem("rug-rocket-id", id);
-    await join("demo", "you", id);
+    await join("demo", "you");
   }
 
   async function startWallet() {
     if (!publicKey) return;
-    const id = `wallet-${publicKey.toBase58()}`;
-    await join("wallet", publicKey.toBase58().slice(0, 4) + "…" + publicKey.toBase58().slice(-4), id);
+    await join("wallet", publicKey.toBase58().slice(0, 4) + "…" + publicKey.toBase58().slice(-4));
   }
 
   const riders = snapshot?.players.filter((p) => p.status !== "idle") ?? [];
@@ -376,9 +395,10 @@ export function RugRocketApp() {
               </div>
             )}
             <p className="mt-2">
-              Wallet mode joins the same live lobby. On-chain settlement uses the Rug Rocket Anchor
-              program: VRF locks the crash point, then join / boost / cash-out run on the Ephemeral
-              Rollup.
+              Instant Play uses Demo VRF, an off-chain draw with the same crash formula. It is not a
+              MagicBlock VRF callback. Wallet mode joins the same live lobby. The on-chain program
+              locks the crash point with MagicBlock VRF, then join / boost / cash-out run on the
+              Ephemeral Rollup.
             </p>
           </div>
         </aside>
@@ -439,9 +459,27 @@ function ProofModal({
             CLOSE
           </button>
         </div>
+        <p
+          className={`mt-3 rounded border px-3 py-2 font-mono text-xs ${
+            proof.source === "demo-vrf"
+              ? "border-[#FFB020]/50 text-[#FFB020]"
+              : "border-[#14F195]/50 text-[#14F195]"
+          }`}
+        >
+          {proof.source === "demo-vrf"
+            ? "Demo VRF — Instant Play. This round used an off-chain demo draw. It is not an on-chain MagicBlock VRF callback."
+            : "On-chain MagicBlock VRF — Solana Devnet. This crash point came from a MagicBlock VRF callback."}
+        </p>
         <dl className="mt-4 space-y-2 font-mono text-xs">
           <Row label="ROUND" value={String(proof.roundId)} />
-          <Row label="SOURCE" value={proof.source} />
+          <Row
+            label="SOURCE"
+            value={
+              proof.source === "demo-vrf"
+                ? "Demo VRF — Instant Play"
+                : "On-chain MagicBlock VRF — Solana Devnet"
+            }
+          />
           <Row label="QUEUE" value={proof.queue} />
           <Row label="CALLER SEED" value={proof.callerSeed} />
           <Row label="VRF BYTES" value={proof.randomness} />

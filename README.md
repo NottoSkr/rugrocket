@@ -48,7 +48,11 @@ Crash derivation (same in Rust and TypeScript):
 2. If `sample % 33 == 0`, the round insta-rugs at `1.00x`.
 3. Otherwise `crash_bps = max(100, (2^32 * 99) / ((sample >> 32) + 1))`, capped at `10_000.00x`.
 
-The proof drawer shows the caller seed, VRF bytes, SHA-256, crash point, and derivation after every round. Instant Play uses the same formula against a locally generated 32-byte draw so the UI is inspectable before a wallet is connected. The on-chain path is the MagicBlock VRF callback.
+The proof drawer shows the caller seed, VRF bytes, SHA-256, crash point, and derivation after every round. Instant Play labels that drawer **Demo VRF — Instant Play** because the live lobby uses a locally generated 32-byte draw with the same formula. An on-chain round labels the drawer **On-chain MagicBlock VRF — Solana Devnet**.
+
+Lobby seats are capped at 32 human players. Idle sessions drop after 90 seconds. Game actions use a server-issued HttpOnly session cookie rather than a caller-supplied player id.
+
+`initialize` accepts only the program upgrade authority. `refund_escrow` returns unjoined deposits, excess escrow, and stakes stuck in a stalled round.
 
 ### 2x BOOST
 
@@ -67,7 +71,7 @@ While riding, a player can toggle boost:
 | `Round` | `["round", round_id]` | Status, VRF bytes, crash point |
 | `PlayerBet` | `["bet", round, player]` | Stake, boost, cash-out, payout |
 
-Instructions: `initialize`, `open_round`, `request_randomness`, `callback_crash`, `prepare_bet`, `deposit`, `join_round`, `toggle_boost`, `start_flight`, `cash_out`, `crash_round`, `settle_payout`, `delegate_round`, `delegate_bet`, `commit_round`, `undelegate_round`, `commit_bet`, `undelegate_bet`.
+Instructions: `initialize`, `open_round`, `request_randomness`, `callback_crash`, `prepare_bet`, `deposit`, `join_round`, `toggle_boost`, `start_flight`, `cash_out`, `crash_round`, `settle_payout`, `refund_escrow`, `delegate_round`, `delegate_bet`, `commit_round`, `undelegate_round`, `commit_bet`, `undelegate_bet`.
 
 Program id: `7eBPkKSGuG5zrUA4PpHkHbpopKGzD7Lhbg4yq6yjA9te`
 

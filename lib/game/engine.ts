@@ -18,6 +18,8 @@ import type {
 const BETTING_MS = 6_000;
 const CRASH_HOLD_MS = 4_800;
 const STARTING_BALANCE = 10;
+const MAX_HUMAN_PLAYERS = 32;
+const STALE_PLAYER_MS = 90_000;
 const BOT_HANDLES = [
   "trenchfox",
   "solbunny",
@@ -34,6 +36,7 @@ interface InternalPlayer extends LobbyPlayer {
   mode: "demo" | "wallet";
   cashTarget: number | null;
   boostAt: number | null;
+  lastSeen: number;
 }
 
 interface RoundState {
@@ -56,6 +59,7 @@ class GameEngine {
   private round: RoundState;
   private timer: ReturnType<typeof setInterval> | null = null;
   private listeners = new Set<(snap: GameSnapshot) => void>();
+  private lastPruneAt = 0;
 
   constructor() {
     this.round = this.freshRound(1, Date.now());
@@ -87,15 +91,43 @@ class GameEngine {
     this.emit();
   }
 
+  hasPlayer(id: string) {
+    return this.players.has(id);
+  }
+
+  touch(id: string) {
+    const player = this.players.get(id);
+    if (player && !player.bot) player.lastSeen = Date.now();
+  }
+
+  pruneStale(): string[] {
+    const now = Date.now();
+    const removed: string[] = [];
+    for (const player of this.players.values()) {
+      if (player.bot) continue;
+      const inRound = player.status === "betting" || player.status === "riding";
+      if (!inRound && now - player.lastSeen > STALE_PLAYER_MS) {
+        this.players.delete(player.id);
+        removed.push(player.id);
+      }
+    }
+    if (removed.length > 0) this.emit();
+    return removed;
+  }
+
   ensurePlayer(id: string, handle: string, mode: "demo" | "wallet"): PlayerWallet {
+    this.pruneStale();
     let player = this.players.get(id);
     if (!player) {
+      const humans = [...this.players.values()].filter((entry) => !entry.bot).length;
+      if (humans >= MAX_HUMAN_PLAYERS) throw new Error("Lobby is full");
       player = this.makePlayer(id, handle, false, mode);
       this.players.set(id, player);
     } else {
       player.handle = handle.slice(0, 18) || player.handle;
       player.mode = mode;
     }
+    player.lastSeen = Date.now();
     this.emit();
     return this.walletOf(player);
   }
@@ -204,6 +236,10 @@ class GameEngine {
     } else if (this.round.phase === "crashed" && now >= this.round.phaseEndsAt) {
       this.startRoundClock();
     }
+    if (now - this.lastPruneAt >= 1000) {
+      this.lastPruneAt = now;
+      this.pruneStale();
+    }
     this.emit();
   }
 
@@ -233,9 +269,9 @@ class GameEngine {
       randomness: hex(this.round.randomness),
       hash: this.round.hash,
       crashPoint: this.round.crashPoint,
-      derivation: derivationText(this.round.randomness, this.round.crashPoint),
+      derivation: `Demo VRF — Instant Play · ${derivationText(this.round.randomness, this.round.crashPoint)}`,
       source: "demo-vrf",
-      queue: "MagicBlock VRF · DEFAULT_EPHEMERAL_QUEUE 5hBR571xnXppuCPveTrctfTU7tJLSN94nq7kv7FRK5Tc",
+      queue: "Demo VRF — Instant Play · off-chain draw, not a MagicBlock VRF callback",
     };
     this.history.unshift({
       roundId: this.round.roundId,
@@ -368,6 +404,7 @@ class GameEngine {
       mode,
       cashTarget: null,
       boostAt: null,
+      lastSeen: Date.now(),
     };
   }
 

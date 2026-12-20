@@ -877,6 +877,13 @@
           }
         },
         {
+          "name": "program",
+          "address": "7eBPkKSGuG5zrUA4PpHkHbpopKGzD7Lhbg4yq6yjA9te"
+        },
+        {
+          "name": "program_data"
+        },
+        {
           "name": "system_program",
           "address": "11111111111111111111111111111111"
         }
@@ -1217,6 +1224,98 @@
           }
         }
       ]
+    },
+    {
+      "name": "refund_escrow",
+      "docs": [
+        "Return escrow that is not locked in a live bet.",
+        "Unjoined deposits, excess above the joined stake, and bets stuck in a",
+        "stalled round (VRF never arrives, flight never starts, or crash never",
+        "lands) can be reclaimed by the player. A finished round still settles",
+        "through `settle_payout`."
+      ],
+      "discriminator": [
+        107,
+        186,
+        89,
+        99,
+        26,
+        194,
+        23,
+        204
+      ],
+      "accounts": [
+        {
+          "name": "player",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "round",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  114,
+                  111,
+                  117,
+                  110,
+                  100
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round.round_id",
+                "account": "Round"
+              }
+            ]
+          }
+        },
+        {
+          "name": "player_bet",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  98,
+                  101,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "round"
+              },
+              {
+                "kind": "account",
+                "path": "player"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "args": []
     },
     {
       "name": "request_randomness",
@@ -1733,6 +1832,11 @@
       "code": 6011,
       "name": "CrashTooEarly",
       "msg": "Crash point has not been reached"
+    },
+    {
+      "code": 6012,
+      "name": "NothingToRefund",
+      "msg": "No escrow is available to refund"
     }
   ],
   "types": [
