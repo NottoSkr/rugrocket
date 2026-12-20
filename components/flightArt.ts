@@ -6,6 +6,43 @@ export interface Pose {
   angle: number;
 }
 
+const TRAIL_MS = 2400;
+
+/** Smooth, never-flat climb: rises fast early, keeps easing upward at high multipliers. */
+function climbFor(mult: number) {
+  const lift = Math.log(Math.max(1, mult)) / Math.log(4);
+  return 1 - 1 / (1 + lift);
+}
+
+function headX(w: number, elapsedMs: number) {
+  const launchX = w * 0.18;
+  const cruiseX = w * 0.5;
+  const easeT = Math.min(1, Math.max(0, elapsedMs) / 1600);
+  const ease = 1 - (1 - easeT) ** 3;
+  return launchX + (cruiseX - launchX) * ease;
+}
+
+/**
+ * One point on the flight line, `ageMs` behind the craft. The craft always rides
+ * the head of this same line, so the curve and the vehicle can never drift apart.
+ */
+export function flightPoint(
+  w: number,
+  h: number,
+  elapsedMs: number,
+  ageMs: number,
+  chart: (ms: number) => number,
+) {
+  const hx = headX(w, elapsedMs);
+  const tailX = w * 0.04;
+  const x = hx - (ageMs / TRAIL_MS) * (hx - tailX);
+  const sample = Math.max(0, elapsedMs - ageMs);
+  const y = h * 0.74 - climbFor(chart(sample)) * h * 0.46;
+  return { x, y };
+}
+
+export const FLIGHT_TRAIL_MS = TRAIL_MS;
+
 export function flightPose(
   w: number,
   h: number,
@@ -13,22 +50,20 @@ export function flightPose(
   phase: string,
   t: number,
   heat: number,
+  chart: (ms: number) => number,
 ): Pose {
   const launchX = w * 0.18;
-  const launchY = h * 0.72;
+  const launchY = h * 0.74;
+  void heat;
   if (phase === "betting" || elapsedMs <= 0) {
     return { x: launchX, y: launchY + Math.sin(t / 640) * 0.6, angle: -0.38 };
   }
-  const easeT = Math.min(1, elapsedMs / 1500);
-  const ease = 1 - (1 - easeT) ** 3;
-  const sweetX = w * 0.65;
-  const sweetY = h * 0.38;
-  const bob = Math.sin(t / 280) * 0.7;
-  return {
-    x: launchX + (sweetX - launchX) * ease,
-    y: launchY + (sweetY - launchY) * ease + bob,
-    angle: -0.58 + ease * 0.3,
-  };
+  const head = flightPoint(w, h, elapsedMs, 0, chart);
+  const back = flightPoint(w, h, elapsedMs, 160, chart);
+  const slope = Math.atan2(head.y - back.y, Math.max(1, head.x - back.x));
+  const angle = Math.max(-1.05, Math.min(-0.18, slope));
+  const bob = phase === "flying" ? Math.sin(t / 280) * 0.6 : 0;
+  return { x: head.x, y: head.y + bob, angle };
 }
 
 export function worldScroll(elapsedMs: number, mult: number, phase: string, t: number): number {

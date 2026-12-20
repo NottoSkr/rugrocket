@@ -4,7 +4,7 @@ import { useEffect, useRef } from "react";
 import { chartMultiplier, personalMultiplier } from "@/lib/game/crash";
 import type { GameTheme } from "@/lib/game/themes";
 import type { GameSnapshot, LobbyPlayer } from "@/lib/game/types";
-import { drawCraft, drawExhaust, drawWorld, flightPose, worldScroll } from "./flightArt";
+import { FLIGHT_TRAIL_MS, drawCraft, drawExhaust, drawWorld, flightPoint, flightPose, worldScroll } from "./flightArt";
 
 interface Particle {
   x: number;
@@ -65,6 +65,9 @@ export function GameCanvas({
     let ambientSeed = 1;
     let clockOffset = 0;
     let clockReady = false;
+    let lastServerTime = 0;
+    let steadyRound = -1;
+    let steadyElapsed = 0;
 
     const resize = () => {
       const parent = canvas.parentElement;
@@ -86,12 +89,28 @@ export function GameCanvas({
       const active = themeRef.current;
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
-      if (snap?.serverTime) {
+      // Sample the server clock only when a NEW snapshot arrives. Re-sampling the
+      // same stale snapshot every frame dragged the clock backwards between
+      // updates and then snapped it forward, which made the craft stutter.
+      if (snap?.serverTime && snap.serverTime !== lastServerTime) {
+        lastServerTime = snap.serverTime;
         const sample = snap.serverTime - Date.now();
-        clockOffset = clockReady ? clockOffset * 0.82 + sample * 0.18 : sample;
+        clockOffset = clockReady ? clockOffset * 0.85 + sample * 0.15 : sample;
         clockReady = true;
       }
-      drawFrame(ctx, w, h, t, snap, selfRef.current, active, clockOffset, {
+      // Flight time never runs backwards inside a round.
+      let steady: number | null = null;
+      if (snap?.phase === "flying" && snap.flightStartedAt) {
+        const raw = Date.now() + clockOffset - snap.flightStartedAt;
+        if (snap.roundId !== steadyRound) {
+          steadyRound = snap.roundId;
+          steadyElapsed = raw;
+        } else {
+          steadyElapsed = Math.max(steadyElapsed, raw);
+        }
+        steady = steadyElapsed;
+      }
+      drawFrame(ctx, w, h, t, snap, selfRef.current, active, clockOffset, steady, {
         particles,
         chutes,
         seen,
@@ -147,6 +166,7 @@ function drawFrame(
   selfId: string | null,
   theme: GameTheme,
   clockOffset: number,
+  steadyElapsed: number | null,
   fx: {
     particles: Particle[];
     chutes: Chute[];
@@ -176,7 +196,7 @@ function drawFrame(
 
   const previewElapsed =
     snap?.phase === "flying" && snap.flightStartedAt
-      ? now - snap.flightStartedAt
+      ? (steadyElapsed ?? now - snap.flightStartedAt)
       : snap?.phase === "crashed" && snap.flightStartedAt
         ? Math.max(0, (snap.serverTime || now) - snap.flightStartedAt)
         : 0;
@@ -207,7 +227,7 @@ function drawFrame(
 
   const elapsed =
     snap.phase === "flying" && snap.flightStartedAt
-      ? now - snap.flightStartedAt
+      ? (steadyElapsed ?? now - snap.flightStartedAt)
       : snap.phase === "crashed" && snap.flightStartedAt
         ? Math.max(0, (snap.serverTime || now) - snap.flightStartedAt)
         : 0;
@@ -218,7 +238,7 @@ function drawFrame(
         ? (snap.crashPoint ?? snap.multiplier)
         : chartMultiplier(elapsed);
 
-  const pose = flightPose(w, h, elapsed, snap.phase, t, heat);
+  const pose = flightPose(w, h, elapsed, snap.phase, t, heat, chartMultiplier);
   const shaking = Boolean(snap.shakeout && snap.phase === "flying");
   drawFlightCurve(ctx, w, h, elapsed, snap.phase, t, theme, shaking);
   const here = { x: pose.x, y: pose.y };
@@ -527,41 +547,37 @@ function drawFlightCurve(
   shaking: boolean,
 ) {
   if (phase !== "flying" && phase !== "crashed") return;
-  const steps = 32;
-  const windowMs = 2400;
+  void t;
+  const steps = 40;
   ctx.beginPath();
   for (let i = steps; i >= 0; i--) {
-    const age = (windowMs * i) / steps;
-    const sample = Math.max(0, elapsed - age);
-    const mult = chartMultiplier(sample);
-    const x = w * 0.08 + (1 - age / windowMs) * w * 0.78;
-    const climb = Math.min(1, Math.log(Math.max(1, mult)) / Math.log(8));
+    const age = (FLIGHT_TRAIL_MS * i) / steps;
+    const point = flightPoint(w, h, elapsed, age, chartMultiplier);
     const dip = shaking && i < 4 ? (4 - i) * 0.6 : 0;
-    const y = h * 0.78 - climb * h * 0.42 + dip;
-    if (i === steps) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
+    if (i === steps) ctx.moveTo(point.x, point.y + dip);
+    else ctx.lineTo(point.x, point.y + dip);
   }
   ctx.strokeStyle = shaking ? "rgba(255, 90, 110, 0.98)" : "rgba(255, 255, 255, 0.88)";
   ctx.globalAlpha = 1;
   ctx.lineWidth = shaking ? 4.5 : 3;
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
   ctx.shadowColor = shaking ? "#ff3b5c" : theme.accent;
   ctx.shadowBlur = shaking ? 18 : 12;
   ctx.stroke();
   ctx.shadowBlur = 0;
   ctx.globalAlpha = 1;
   if (shaking) {
-    const mult = chartMultiplier(elapsed);
-    const climb = Math.min(1, Math.log(Math.max(1, mult)) / Math.log(8));
-    const x = w * 0.08 + w * 0.78;
-    const y = h * 0.78 - climb * h * 0.42;
+    // Red fake-out wick hanging off the head of the line.
+    const head = flightPoint(w, h, elapsed, 0, chartMultiplier);
     ctx.strokeStyle = "#ff3b5c";
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(x, y - 10);
-    ctx.lineTo(x, y + 28);
+    ctx.moveTo(head.x, head.y - 10);
+    ctx.lineTo(head.x, head.y + 28);
     ctx.stroke();
     ctx.fillStyle = "rgba(255, 59, 92, 0.9)";
-    ctx.fillRect(x - 4, y + 6, 8, 18);
+    ctx.fillRect(head.x - 4, head.y + 6, 8, 18);
   }
 }
 
