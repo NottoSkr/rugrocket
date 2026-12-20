@@ -112,10 +112,8 @@ function isIp(value: string): boolean {
   return value.length > 0 && value.length <= 64 && /^[0-9a-fA-F:.]+$/.test(value);
 }
 
-/** Connection address used only for cookieless rate limits. Seats never resume from this key alone when a signed client cookie is present. */
+/** Platform connection address. Client-supplied X-Real-IP is ignored so a caller cannot pick the peer key. */
 export function connectionAddress(request: Request): string {
-  const realIp = request.headers.get("x-real-ip")?.trim() ?? "";
-  if (isIp(realIp)) return realIp;
   const forwarded = request.headers.get("x-forwarded-for");
   if (forwarded) {
     const hops = forwarded.split(",").map((part) => part.trim()).filter(Boolean);
@@ -125,10 +123,13 @@ export function connectionAddress(request: Request): string {
   return "direct";
 }
 
-export function requestLimitKey(request: Request): string {
-  const clientId = readClientId(request);
-  if (clientId) return `client:${clientId}`;
+export function requestPeerKey(request: Request): string {
   return `peer:${connectionAddress(request)}`;
+}
+
+export function requestClientKey(request: Request): string | null {
+  const clientId = readClientId(request);
+  return clientId ? clientSeatKey(clientId) : null;
 }
 
 export function requestIsCookieless(request: Request): boolean {
@@ -248,8 +249,29 @@ export function dropOrphanSessions(hasPlayer: (playerId: string) => boolean) {
   dropSessionsForPlayers(orphans);
 }
 
-export function allowNewSession(limitKey: string, cookieless = false): boolean {
-  if (!allowKeyed(rateMaps().sessions, limitKey, SESSION_WINDOW_MS, MAX_NEW_SESSIONS_PER_CLIENT)) {
+function allowPeerAndClient(
+  buckets: Map<string, number[]>,
+  clientKey: string | null,
+  peerKey: string,
+  windowMs: number,
+  clientMax: number,
+  peerMax: number,
+): boolean {
+  if (clientKey && !allowKeyed(buckets, clientKey, windowMs, clientMax)) return false;
+  return allowKeyed(buckets, peerKey, windowMs, peerMax);
+}
+
+export function allowNewSession(clientKey: string | null, peerKey: string, cookieless = false): boolean {
+  if (
+    !allowPeerAndClient(
+      rateMaps().sessions,
+      clientKey,
+      peerKey,
+      SESSION_WINDOW_MS,
+      MAX_NEW_SESSIONS_PER_CLIENT,
+      MAX_NEW_SESSIONS_PER_CLIENT,
+    )
+  ) {
     return false;
   }
   if (!cookieless) return true;
@@ -260,8 +282,17 @@ export function allowNewSession(limitKey: string, cookieless = false): boolean {
   );
 }
 
-export function allowClientAction(limitKey: string, cookieless = false): boolean {
-  if (!allowKeyed(rateMaps().actions, limitKey, ACTION_WINDOW_MS, MAX_ACTIONS_PER_CLIENT)) {
+export function allowClientAction(clientKey: string | null, peerKey: string, cookieless = false): boolean {
+  if (
+    !allowPeerAndClient(
+      rateMaps().actions,
+      clientKey,
+      peerKey,
+      ACTION_WINDOW_MS,
+      MAX_ACTIONS_PER_CLIENT,
+      MAX_ACTIONS_PER_CLIENT,
+    )
+  ) {
     return false;
   }
   if (!cookieless) return true;
@@ -270,6 +301,16 @@ export function allowClientAction(limitKey: string, cookieless = false): boolean
     ACTION_WINDOW_MS,
     MAX_COOKIELESS_ACTIONS,
   );
+}
+
+const erStatusKey = "__rugRocketErStatusRates__";
+const ER_STATUS_WINDOW_MS = 20_000;
+const MAX_ER_STATUS_PER_PEER = 12;
+
+export function allowErStatus(peerKey: string): boolean {
+  const g = globalThis as typeof globalThis & { [erStatusKey]?: Map<string, number[]> };
+  if (!g[erStatusKey]) g[erStatusKey] = new Map();
+  return allowKeyed(g[erStatusKey], peerKey, ER_STATUS_WINDOW_MS, MAX_ER_STATUS_PER_PEER);
 }
 
 export function sessionCookie(token: string, secure: boolean): string {

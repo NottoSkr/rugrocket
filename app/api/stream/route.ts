@@ -1,52 +1,49 @@
 import { getEngine } from "@/lib/game/engine";
 import {
-  MAX_COOKIELESS_STREAMS,
   appendCookies,
   ensureClient,
-  requestIsCookieless,
-  requestLimitKey,
+  requestClientKey,
+  requestPeerKey,
 } from "@/lib/game/session";
 
 export const dynamic = "force-dynamic";
 
 const MAX_STREAMS = 256;
 const MAX_STREAMS_PER_CLIENT = 4;
+const MAX_STREAMS_PER_PEER = 4;
 
 const globalKey = "__rugRocketStreams__";
 
-function streams(): Map<string, string> {
-  const g = globalThis as typeof globalThis & { [globalKey]?: Map<string, string> | Set<string> };
+interface StreamOwner {
+  clientKey: string | null;
+  peerKey: string;
+}
+
+function streams(): Map<string, StreamOwner> {
+  const g = globalThis as typeof globalThis & { [globalKey]?: Map<string, StreamOwner> };
   if (!(g[globalKey] instanceof Map)) g[globalKey] = new Map();
-  return g[globalKey];
+  return g[globalKey] as Map<string, StreamOwner>;
 }
 
-function streamsFor(limitKey: string) {
+function streamsFor(match: (owner: StreamOwner) => boolean) {
   let count = 0;
   for (const owner of streams().values()) {
-    if (owner === limitKey) count += 1;
-  }
-  return count;
-}
-
-function cookielessStreams() {
-  let count = 0;
-  for (const owner of streams().values()) {
-    if (owner.startsWith("peer:")) count += 1;
+    if (owner && typeof owner === "object" && match(owner)) count += 1;
   }
   return count;
 }
 
 export async function GET(request: Request) {
   const client = ensureClient(request);
-  const limitKey = requestLimitKey(request);
-  const cookieless = requestIsCookieless(request);
-  if (streamsFor(limitKey) >= MAX_STREAMS_PER_CLIENT) {
+  const clientKey = requestClientKey(request);
+  const peerKey = requestPeerKey(request);
+  if (clientKey && streamsFor((owner) => owner.clientKey === clientKey) >= MAX_STREAMS_PER_CLIENT) {
     return appendCookies(
       Response.json({ error: "Live feed is at capacity for this browser" }, { status: 429 }),
       [client.setCookie],
     );
   }
-  if (cookieless && cookielessStreams() >= MAX_COOKIELESS_STREAMS) {
+  if (streamsFor((owner) => owner.peerKey === peerKey) >= MAX_STREAMS_PER_PEER) {
     return appendCookies(
       Response.json({ error: "Live feed is at capacity for this connection" }, { status: 429 }),
       [client.setCookie],
@@ -60,7 +57,7 @@ export async function GET(request: Request) {
   }
 
   const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  streams().set(id, limitKey);
+  streams().set(id, { clientKey, peerKey });
 
   const engine = getEngine();
   const encoder = new TextEncoder();
