@@ -6,6 +6,13 @@ import { LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
 import { GameCanvas, livePersonal } from "./GameCanvas";
 import { formatMult, heatPercent } from "@/lib/game/crash";
+import {
+  THEME_OPTIONS,
+  THEME_STORAGE_KEY,
+  isThemePreference,
+  resolveTheme,
+  type ThemePreference,
+} from "@/lib/game/themes";
 import type { GameSnapshot, PlayerWallet, RoundResult, VrfProof } from "@/lib/game/types";
 
 const PROGRAM_ID =
@@ -26,6 +33,7 @@ export function RugRocketApp() {
   const [er, setEr] = useState<{ ms: number | null; ok: boolean }>({ ms: null, ok: false });
   const [showBots, setShowBots] = useState(true);
   const [dismissedResultRound, setDismissedResultRound] = useState<number | null>(null);
+  const [themePref, setThemePref] = useState<ThemePreference>("auto");
   const resultCardRef = useRef<HTMLDivElement | null>(null);
   const joinInFlight = useRef<Promise<string> | null>(null);
   const join = useCallback((mode: "demo" | "wallet", handle: string) => {
@@ -118,6 +126,13 @@ export function RugRocketApp() {
   }, [join]);
 
   useEffect(() => {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (isThemePreference(saved)) setThemePref(saved);
+  }, []);
+
+  const theme = resolveTheme(themePref);
+
+  useEffect(() => {
     if (!playerId) return;
     const refresh = () => {
       fetch("/api/action", {
@@ -160,7 +175,9 @@ export function RugRocketApp() {
 
   useEffect(() => {
     if (!showResult) return;
-    resultCardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (window.innerWidth < 1024) {
+      resultCardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
   }, [showResult, lastResult?.roundId]);
 
   async function act(type: string, extra: Record<string, unknown> = {}) {
@@ -204,14 +221,42 @@ export function RugRocketApp() {
   const riders = visibleSnapshot?.players.filter((p) => p.status !== "idle") ?? [];
 
   return (
-    <div className="min-h-screen bg-[#090B10] text-[#E8EEF7]">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 py-3">
+    <div
+      className="min-h-screen text-[#E8EEF7]"
+      style={{
+        background: `radial-gradient(circle at top, ${theme.skyBottom}, ${theme.skyTop} 55%)`,
+        ["--theme-accent" as string]: theme.accent,
+        ["--theme-alt" as string]: theme.accentAlt,
+      }}
+    >
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-black/25 px-4 py-3 backdrop-blur-md">
         <div>
-          <div className="font-mono text-xs tracking-[0.28em] text-[#14F195]">SOLANA TRENCHES</div>
+          <div className="font-mono text-xs tracking-[0.28em]" style={{ color: theme.accent }}>
+            {theme.name.toUpperCase()}
+          </div>
           <h1 className="font-mono text-2xl font-bold tracking-tight">RUG ROCKET</h1>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <StatusBadge er={er} />
+          <label className="flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3 py-1.5 font-mono text-[11px] text-white/80">
+            <span className="sr-only">Theme</span>
+            <select
+              value={themePref}
+              onChange={(event) => {
+                const next = event.target.value;
+                if (!isThemePreference(next)) return;
+                setThemePref(next);
+                window.localStorage.setItem(THEME_STORAGE_KEY, next);
+              }}
+              className="bg-transparent font-mono text-[11px] text-white outline-none"
+            >
+              {THEME_OPTIONS.map((option) => (
+                <option key={option.id} value={option.id} className="bg-[#0C1018] text-white">
+                  {option.id === "auto" ? `Auto · ${themePref === "auto" ? theme.pill : "Live"}` : option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <StatusBadge er={er} accent={theme.accent} />
           <button
             className="rounded px-2 py-1 font-mono text-[10px] text-white/60 hover:text-white/80"
             onClick={() => setProofOpen(true)}
@@ -222,8 +267,8 @@ export function RugRocketApp() {
         </div>
       </header>
 
-      <main className="mx-auto grid max-w-7xl gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_320px]">
-        <section className="overflow-hidden rounded-xl border border-white/10 bg-[#0C1018]">
+      <main className="mx-auto grid max-w-7xl gap-4 p-4 pb-28 lg:grid-cols-[minmax(0,1fr)_320px] lg:pb-4">
+        <section className="overflow-hidden rounded-2xl border border-white/10 bg-white/5 shadow-[0_0_40px_rgba(0,0,0,0.35)] backdrop-blur-md">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-2 font-mono text-xs text-white/60">
             <span>ROUND #{snapshot?.roundId ?? "—"}</span>
             <span>
@@ -232,18 +277,21 @@ export function RugRocketApp() {
                 : snapshot.phase === "betting"
                   ? `PREPARE FOR NEXT ROUND ${(countdown / 1000).toFixed(1)}s`
                   : snapshot.phase === "flying"
-                    ? "LIVE CANDLE"
+                    ? "LIVE FLIGHT"
                     : snapshot.phase === "crashed"
-                      ? `DEV DUMPED · NEXT IN ${(countdown / 1000).toFixed(1)}s`
-                      : "DEV DUMPED"}
+                      ? `${theme.crashHeadline} · NEXT IN ${(countdown / 1000).toFixed(1)}s`
+                      : theme.crashHeadline}
             </span>
             <span>POT {(snapshot?.pot ?? 0).toFixed(2)} SOL</span>
           </div>
-          <div className={`relative w-full ${showResult ? "h-[168px] sm:h-[200px] md:h-[240px]" : "h-[300px] sm:h-[420px] md:h-[520px]"}`}>
-            <GameCanvas snapshot={visibleSnapshot} selfId={playerId} />
+          <div className={`relative w-full ${showResult ? "h-[220px] sm:h-[260px] md:h-[300px]" : "h-[340px] sm:h-[460px] md:h-[560px]"}`}>
+            <GameCanvas snapshot={visibleSnapshot} selfId={playerId} theme={theme} />
             {snapshot?.phase === "betting" && (
               <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center px-3">
-                <div className="rounded-full border border-[#14F195]/40 bg-[#090B10]/85 px-4 py-2 text-center font-mono text-xs tracking-[0.16em] text-[#14F195]">
+                <div
+                  className="rounded-full border bg-black/55 px-4 py-2 text-center font-mono text-xs tracking-[0.16em] backdrop-blur-md"
+                  style={{ borderColor: `${theme.accent}66`, color: theme.accent }}
+                >
                   PREPARE FOR NEXT ROUND · {(countdown / 1000).toFixed(1)}s
                 </div>
               </div>
@@ -265,12 +313,12 @@ export function RugRocketApp() {
         </section>
 
         <aside className="flex flex-col gap-3">
-          <div className="rounded-xl border border-white/10 bg-[#0C1018] p-4">
+          <div className="sticky bottom-3 z-20 rounded-2xl border border-white/10 bg-[#0C1018]/90 p-4 shadow-[0_0_30px_rgba(0,0,0,0.45)] backdrop-blur-md lg:static">
             <div className="flex items-center justify-between font-mono text-xs text-white/50">
               <span>{wallet ? wallet.handle : "SPECTATOR"}</span>
               <span>{wallet ? `${wallet.balance.toFixed(2)} SOL` : "—"}</span>
             </div>
-            <div className="mt-3 font-mono text-4xl text-[#14F195]">{formatMult(personal)}</div>
+            <div className="mt-3 font-mono text-4xl" style={{ color: theme.accent }}>{formatMult(personal)}</div>
             <div className="mt-1 font-mono text-xs text-white/50">
               CHART {formatMult(snapshot?.multiplier ?? 1)}
               {ridingBoost ? " · 2x BOOST ARMED" : ""}
@@ -318,7 +366,8 @@ export function RugRocketApp() {
             <button
               disabled={snapshot?.phase !== "betting" || me?.status === "betting"}
               onClick={() => act("bet", { amount: Number(bet) })}
-              className="mt-3 w-full rounded bg-[#14F195] py-3 font-mono text-sm font-bold text-[#04140C] disabled:opacity-30"
+              className="mt-3 w-full rounded py-3 font-mono text-sm font-bold text-[#04140C] disabled:opacity-30"
+              style={{ background: theme.accent }}
             >
               PLACE BET
             </button>
@@ -346,11 +395,12 @@ export function RugRocketApp() {
             )}
           </div>
 
-          <div className="rounded-xl border border-white/10 bg-[#0C1018] p-4">
+          <div className="rounded-2xl border border-white/10 bg-white/5 p-4 backdrop-blur-md">
             <div className="flex items-center justify-between">
               <h2 className="font-mono text-xs tracking-[0.2em] text-white/50">LIVE LOBBY</h2>
               <button
-                className="font-mono text-[10px] text-[#14F195]"
+                className="font-mono text-[10px]"
+                style={{ color: theme.accent }}
                 onClick={() => setShowBots((value) => !value)}
               >
                 BOTS {showBots ? "ON" : "OFF"}
@@ -503,9 +553,9 @@ function RoundResultCard({
   );
 }
 
-function StatusBadge({ er }: { er: { ms: number | null; ok: boolean } }) {
+function StatusBadge({ er, accent }: { er: { ms: number | null; ok: boolean }; accent: string }) {
   return (
-    <div className="rounded border border-[#14F195]/40 px-2 py-1 font-mono text-[10px] text-[#14F195]">
+    <div className="rounded border px-2 py-1 font-mono text-[10px]" style={{ borderColor: `${accent}66`, color: accent }}>
       ER {er.ok ? "LIVE" : "PING"} · RPC {er.ms != null ? `${er.ms}ms` : "—"} · EXEC
       TARGET {"<"}50ms · ZERO-FEE · MAGICBLOCK
     </div>
