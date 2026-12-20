@@ -2,6 +2,15 @@ export type Phase = "betting" | "flying" | "crashed";
 
 export type PlayerStatus = "idle" | "betting" | "riding" | "cashed" | "rugged" | "blown";
 
+export interface RoundResult {
+  roundId: number;
+  outcome: "cashed" | "rugged" | "blown";
+  multiplier: number;
+  bet: number;
+  payout: number;
+  net: number;
+}
+
 export interface LobbyPlayer {
   id: string;
   handle: string;
@@ -14,6 +23,7 @@ export interface LobbyPlayer {
   payout: number;
   label: string | null;
   ejectAt: number | null;
+  lastResult: RoundResult | null;
 }
 
 export interface HistoryItem {

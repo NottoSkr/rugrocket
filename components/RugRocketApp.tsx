@@ -6,7 +6,7 @@ import { LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { WalletMultiButton } from "@solana/wallet-adapter-react-ui";
 import { GameCanvas, livePersonal } from "./GameCanvas";
 import { formatMult, heatPercent } from "@/lib/game/crash";
-import type { GameSnapshot, PlayerWallet, VrfProof } from "@/lib/game/types";
+import type { GameSnapshot, PlayerWallet, RoundResult, VrfProof } from "@/lib/game/types";
 
 const PROGRAM_ID =
   process.env.NEXT_PUBLIC_RUG_ROCKET_PROGRAM_ID ||
@@ -23,8 +23,9 @@ export function RugRocketApp() {
   const [error, setError] = useState<string | null>(null);
   const [proofOpen, setProofOpen] = useState(false);
   const [lastProof, setLastProof] = useState<VrfProof | null>(null);
-  const openedProofRound = useRef<number | null>(null);
   const [er, setEr] = useState<{ ms: number | null; ok: boolean }>({ ms: null, ok: false });
+  const [showBots, setShowBots] = useState(true);
+  const [dismissedResultRound, setDismissedResultRound] = useState<number | null>(null);
   const join = useCallback(async (mode: "demo" | "wallet", handle: string) => {
     const res = await fetch("/api/action", {
       method: "POST",
@@ -77,17 +78,6 @@ export function RugRocketApp() {
   useEffect(() => {
     if (snapshot?.proof) setLastProof(snapshot.proof);
   }, [snapshot?.proof?.roundId, snapshot?.proof?.hash]);
-
-  useEffect(() => {
-    if (!playerId || snapshot?.phase !== "crashed" || !snapshot.proof) return;
-    if (openedProofRound.current === snapshot.roundId) return;
-    const roundId = snapshot.roundId;
-    const id = window.setTimeout(() => {
-      openedProofRound.current = roundId;
-      setProofOpen(true);
-    }, 1200);
-    return () => window.clearTimeout(id);
-  }, [playerId, snapshot?.phase, snapshot?.roundId, snapshot?.proof?.roundId]);
 
   useEffect(() => {
     if (!publicKey) {
@@ -158,7 +148,12 @@ export function RugRocketApp() {
         ? livePersonal(snapshot, playerId)
         : 1;
   const heat = heatPercent(personal, ridingBoost);
-  const countdown = snapshot?.phase === "betting" ? snapshot.countdownMs : 0;
+  const countdown = snapshot?.phase === "betting" || snapshot?.phase === "crashed" ? snapshot.countdownMs : 0;
+  const lastResult = me?.lastResult ?? null;
+  const resultReady =
+    Boolean(lastResult) &&
+    (snapshot?.phase === "crashed" || (lastResult != null && snapshot != null && lastResult.roundId !== snapshot.roundId));
+  const showResult = Boolean(resultReady && lastResult && dismissedResultRound !== lastResult.roundId);
 
   async function act(type: string, extra: Record<string, unknown> = {}) {
     if (!playerId) return;
@@ -187,7 +182,11 @@ export function RugRocketApp() {
     await join("wallet", publicKey.toBase58().slice(0, 4) + "…" + publicKey.toBase58().slice(-4));
   }
 
-  const riders = snapshot?.players.filter((p) => p.status !== "idle") ?? [];
+  const visibleSnapshot =
+    snapshot && !showBots
+      ? { ...snapshot, players: snapshot.players.filter((player) => !player.bot) }
+      : snapshot;
+  const riders = visibleSnapshot?.players.filter((p) => p.status !== "idle") ?? [];
 
   return (
     <div className="min-h-screen bg-[#090B10] text-[#E8EEF7]">
@@ -199,10 +198,10 @@ export function RugRocketApp() {
         <div className="flex flex-wrap items-center gap-2">
           <StatusBadge er={er} />
           <button
-            className="rounded border border-white/15 px-3 py-1.5 font-mono text-xs hover:border-[#14F195]"
+            className="rounded px-2 py-1 font-mono text-[10px] text-white/40 hover:text-white/70"
             onClick={() => setProofOpen(true)}
           >
-            VRF PROOF
+            Verify
           </button>
           <WalletMultiButton />
         </div>
@@ -216,15 +215,24 @@ export function RugRocketApp() {
               {!snapshot
                 ? "SYNCING LOBBY"
                 : snapshot.phase === "betting"
-                  ? `BETTING ${(countdown / 1000).toFixed(1)}s`
+                  ? `PREPARE FOR NEXT ROUND ${(countdown / 1000).toFixed(1)}s`
                   : snapshot.phase === "flying"
                     ? "LIVE CANDLE"
-                    : "DEV DUMPED"}
+                    : snapshot.phase === "crashed"
+                      ? `DEV DUMPED · NEXT IN ${(countdown / 1000).toFixed(1)}s`
+                      : "DEV DUMPED"}
             </span>
             <span>POT {(snapshot?.pot ?? 0).toFixed(2)} SOL</span>
           </div>
           <div className="relative h-[300px] w-full sm:h-[420px] md:h-[520px]">
-            <GameCanvas snapshot={snapshot} selfId={playerId} />
+            <GameCanvas snapshot={visibleSnapshot} selfId={playerId} />
+            {playerId && snapshot?.phase === "betting" && (
+              <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center px-3">
+                <div className="rounded-full border border-[#14F195]/40 bg-[#090B10]/85 px-4 py-2 text-center font-mono text-xs tracking-[0.16em] text-[#14F195]">
+                  PREPARE FOR NEXT ROUND · {(countdown / 1000).toFixed(1)}s
+                </div>
+              </div>
+            )}
             {!playerId && (
               <div className="absolute inset-0 flex items-center justify-center bg-[#090B10]/70 p-6">
                 <div className="w-full max-w-md rounded-xl border border-[#14F195]/40 bg-[#0C1018] p-6 text-center shadow-[0_0_40px_rgba(20,241,149,0.12)]">
@@ -249,6 +257,16 @@ export function RugRocketApp() {
               </div>
             )}
           </div>
+          {showResult && lastResult && (
+            <RoundResultCard
+              result={lastResult}
+              phase={snapshot?.phase ?? "betting"}
+              countdownMs={countdown}
+              canVerify={Boolean(snapshot?.proof || lastProof)}
+              onVerify={() => setProofOpen(true)}
+              onClose={() => setDismissedResultRound(lastResult.roundId)}
+            />
+          )}
           <HistoryStrip snapshot={snapshot} />
         </section>
 
@@ -319,7 +337,7 @@ export function RugRocketApp() {
               CASH OUT
             </button>
             {error && <p className="mt-2 font-mono text-xs text-[#FF3B5C]">{error}</p>}
-            {me?.label && (
+            {me?.label && snapshot?.phase === "flying" && (
               <p className="mt-2 font-mono text-xs text-[#14F195]">
                 {me.cashoutAt ? `${me.cashoutAt.toFixed(2)}x — ${me.label}` : me.label}
               </p>
@@ -331,15 +349,9 @@ export function RugRocketApp() {
               <h2 className="font-mono text-xs tracking-[0.2em] text-white/50">LIVE LOBBY</h2>
               <button
                 className="font-mono text-[10px] text-[#14F195]"
-                onClick={() =>
-                  fetch("/api/action", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ type: "bots", bots: !snapshot?.botsEnabled }),
-                  })
-                }
+                onClick={() => setShowBots((value) => !value)}
               >
-                BOTS {snapshot?.botsEnabled ? "ON" : "OFF"}
+                BOTS {showBots ? "ON" : "OFF"}
               </button>
             </div>
             <ul className="mt-3 max-h-72 space-y-2 overflow-auto">
@@ -404,6 +416,87 @@ export function RugRocketApp() {
           onClose={() => setProofOpen(false)}
         />
       )}
+    </div>
+  );
+}
+
+function RoundResultCard({
+  result,
+  phase,
+  countdownMs,
+  canVerify,
+  onVerify,
+  onClose,
+}: {
+  result: RoundResult;
+  phase: GameSnapshot["phase"];
+  countdownMs: number;
+  canVerify: boolean;
+  onVerify: () => void;
+  onClose: () => void;
+}) {
+  const won = result.outcome === "cashed";
+  const net = `${result.net >= 0 ? "+" : ""}${result.net.toFixed(2)} SOL`;
+  const prep =
+    phase === "betting"
+      ? `PREPARE FOR NEXT ROUND · ${(countdownMs / 1000).toFixed(1)}s`
+      : phase === "crashed"
+        ? `NEXT ROUND IN ${(countdownMs / 1000).toFixed(1)}s`
+        : "ROUND IN PROGRESS";
+
+  return (
+    <div className="border-t border-white/10 p-3">
+      <div
+        className={`relative rounded-xl border bg-[#0C1018] px-4 pb-4 pt-5 text-center ${
+          won ? "border-[#14F195]/50" : "border-[#FF3B5C]/50"
+        }`}
+      >
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close result"
+          className="absolute right-2 top-2 flex h-11 w-11 items-center justify-center rounded border border-white/15 font-mono text-xl text-white/80"
+        >
+          ×
+        </button>
+        <div className="font-mono text-[10px] tracking-[0.2em] text-white/40">LAST ROUND #{result.roundId}</div>
+        {won ? (
+          <>
+            <div className="mt-2 font-mono text-3xl font-bold tracking-tight text-[#14F195]">YOU WON!</div>
+            <div className="mt-1 font-mono text-sm text-[#14F195]/80">
+              CASHED OUT @ {result.multiplier.toFixed(2)}x
+            </div>
+          </>
+        ) : (
+          <div className="mt-2 font-mono text-3xl font-bold tracking-tight text-[#FF3B5C]">
+            RUGGED @ {result.multiplier.toFixed(2)}x
+          </div>
+        )}
+        <div className={`mt-3 font-mono text-5xl font-bold leading-none ${won ? "text-[#14F195]" : "text-[#FF3B5C]"}`}>
+          {net}
+        </div>
+        <div className="mt-4 flex items-center justify-center gap-6 font-mono text-sm text-white/80">
+          <span>BET {result.bet.toFixed(2)} SOL</span>
+          <span>PAYOUT {result.payout.toFixed(2)} SOL</span>
+        </div>
+        <p className="mt-3 font-mono text-[10px] tracking-[0.14em] text-white/45">{prep}</p>
+        <button
+          type="button"
+          onClick={onClose}
+          className="mt-4 w-full rounded bg-white/10 py-3 font-mono text-sm font-bold text-white"
+        >
+          Ready for Next Round
+        </button>
+        {canVerify && (
+          <button
+            type="button"
+            onClick={onVerify}
+            className="mt-3 font-mono text-[10px] tracking-[0.08em] text-white/35 hover:text-white/60"
+          >
+            ✓ Provably Fair · Verify
+          </button>
+        )}
+      </div>
     </div>
   );
 }

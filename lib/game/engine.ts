@@ -15,8 +15,8 @@ import type {
   VrfProof,
 } from "./types";
 
-const BETTING_MS = 6_000;
-const CRASH_HOLD_MS = 4_800;
+const BETTING_MS = 10_000;
+const CRASH_HOLD_MS = 5_000;
 const STARTING_BALANCE = 10;
 const MAX_HUMAN_PLAYERS = 32;
 const STALE_PLAYER_MS = 90_000;
@@ -268,6 +268,19 @@ class GameEngine {
     }
     this.round.phase = "crashed";
     this.round.phaseEndsAt = now + CRASH_HOLD_MS;
+    for (const player of this.players.values()) {
+      if (player.bet <= 0 || player.lastResult?.roundId === this.round.roundId) continue;
+      if (player.status === "cashed" && player.cashoutAt) {
+        player.lastResult = {
+          roundId: this.round.roundId,
+          outcome: "cashed",
+          multiplier: player.cashoutAt,
+          bet: player.bet,
+          payout: player.payout,
+          net: round2(player.payout - player.bet),
+        };
+      }
+    }
     this.proof = {
       roundId: this.round.roundId,
       callerSeed: hex(this.round.callerSeed),
@@ -377,14 +390,34 @@ class GameEngine {
     player.balance = round2(player.balance + player.payout);
     player.label = exitLabel(personal);
     player.ejectAt = Date.now();
+    player.lastResult = {
+      roundId: this.round.roundId,
+      outcome: "cashed",
+      multiplier: personal,
+      bet: player.bet,
+      payout: player.payout,
+      net: round2(player.payout - player.bet),
+    };
   }
 
   private rug(player: InternalPlayer, status: "rugged" | "blown") {
+    const multiplier =
+      status === "blown"
+        ? personalMultiplier(this.currentChart(), true)
+        : this.round.crashPoint;
     player.status = status;
     player.cashoutAt = null;
     player.payout = 0;
     player.label = status === "blown" ? "BOOST BLOWN" : "RUGGED";
     player.ejectAt = Date.now();
+    player.lastResult = {
+      roundId: this.round.roundId,
+      outcome: status,
+      multiplier,
+      bet: player.bet,
+      payout: 0,
+      net: round2(-player.bet),
+    };
   }
 
   private makePlayer(
@@ -405,6 +438,7 @@ class GameEngine {
       payout: 0,
       label: null,
       ejectAt: null,
+      lastResult: null,
       balance: STARTING_BALANCE,
       mode,
       cashTarget: null,
@@ -426,6 +460,7 @@ class GameEngine {
       payout: player.payout,
       label: player.label,
       ejectAt: player.ejectAt,
+      lastResult: player.lastResult,
     };
   }
 

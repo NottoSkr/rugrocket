@@ -17,7 +17,7 @@ Open [http://127.0.0.1:3000](http://127.0.0.1:3000).
 - Live trench bots bet, boost, eject, and get rugged so a solo judge still sees a full lobby. Toggle bots from the lobby panel.
 - Phantom / Solflare connect on **Solana Devnet**. The HUD talks to MagicBlock ER `https://devnet.magicblock.app` and Magic Router `https://devnet-router.magicblock.app`.
 
-Round loop: ~6s betting countdown, shared flight, crash, VRF proof drawer, then the next candle.
+Round loop: 5s post-crash cooldown, 10s **PREPARE FOR NEXT ROUND** betting window, shared flight, crash, then the next candle. A player's last-round result card stays open until they close it. The card leads with the win or loss and net P&L. Fairness proof stays behind a small **Provably Fair · Verify** control.
 
 ## MagicBlock architecture
 
@@ -50,7 +50,7 @@ Crash derivation (same in Rust and TypeScript):
 
 The proof drawer shows the caller seed, VRF bytes, SHA-256, crash point, and derivation after every round. Instant Play labels that drawer **Demo VRF — Instant Play** because the live lobby uses a locally generated 32-byte draw with the same formula. An on-chain round labels the drawer **On-chain MagicBlock VRF — Solana Devnet**.
 
-Lobby seats are capped at 32 human players, with one active seat per visitor and a per-IP limit on new sessions. Idle sessions drop after 90 seconds. Game actions use a server-issued HttpOnly session cookie rather than a caller-supplied player id. The live feed hides the crash point, crash time, and VRF proof until the round crashes, and caps concurrent connections globally and per IP.
+Lobby seats are capped at 32 human players. A seat resumes only when the caller presents that seat's signed HttpOnly session cookie. A join without a valid cookie always creates a new seat. Idle sessions drop after 90 seconds. The Trench Bots toggle is a local view filter and does not change the shared lobby. The live feed hides the crash point, crash time, and VRF proof until the round crashes, and caps concurrent connections globally.
 
 `initialize` accepts only the program upgrade authority. Round delegation, commit, and undelegation require the config authority. `refund_escrow` returns unjoined deposits, excess escrow, and stakes stuck in a stalled round.
 

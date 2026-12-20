@@ -1,39 +1,24 @@
 import { getEngine } from "@/lib/game/engine";
-import { clientIp } from "@/lib/game/session";
 
 export const dynamic = "force-dynamic";
 
 const MAX_STREAMS = 48;
-const MAX_STREAMS_PER_IP = 2;
-
-interface StreamSlot {
-  ip: string;
-}
 
 const globalKey = "__rugRocketStreams__";
 
-function streams(): Map<string, StreamSlot> {
-  const g = globalThis as typeof globalThis & { [globalKey]?: Map<string, StreamSlot> };
-  if (!g[globalKey]) g[globalKey] = new Map();
+function streams(): Set<string> {
+  const g = globalThis as typeof globalThis & { [globalKey]?: Set<string> };
+  if (!g[globalKey]) g[globalKey] = new Set();
   return g[globalKey];
 }
 
-function streamsForIp(ip: string) {
-  let count = 0;
-  for (const slot of streams().values()) {
-    if (slot.ip === ip) count += 1;
-  }
-  return count;
-}
-
 export async function GET(request: Request) {
-  const ip = clientIp(request);
-  if (streams().size >= MAX_STREAMS || streamsForIp(ip) >= MAX_STREAMS_PER_IP) {
+  if (streams().size >= MAX_STREAMS) {
     return Response.json({ error: "Live feed is at capacity" }, { status: 429 });
   }
 
   const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  streams().set(id, { ip });
+  streams().add(id);
 
   const engine = getEngine();
   const encoder = new TextEncoder();
