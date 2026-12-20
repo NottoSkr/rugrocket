@@ -26,6 +26,7 @@ export function RugRocketApp() {
   const [er, setEr] = useState<{ ms: number | null; ok: boolean }>({ ms: null, ok: false });
   const [showBots, setShowBots] = useState(true);
   const [dismissedResultRound, setDismissedResultRound] = useState<number | null>(null);
+  const resultCardRef = useRef<HTMLDivElement | null>(null);
   const join = useCallback(async (mode: "demo" | "wallet", handle: string) => {
     const res = await fetch("/api/action", {
       method: "POST",
@@ -155,6 +156,11 @@ export function RugRocketApp() {
     (snapshot?.phase === "crashed" || (lastResult != null && snapshot != null && lastResult.roundId !== snapshot.roundId));
   const showResult = Boolean(resultReady && lastResult && dismissedResultRound !== lastResult.roundId);
 
+  useEffect(() => {
+    if (!showResult) return;
+    resultCardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [showResult, lastResult?.roundId]);
+
   async function act(type: string, extra: Record<string, unknown> = {}) {
     if (!playerId) return;
     setError(null);
@@ -198,7 +204,7 @@ export function RugRocketApp() {
         <div className="flex flex-wrap items-center gap-2">
           <StatusBadge er={er} />
           <button
-            className="rounded px-2 py-1 font-mono text-[10px] text-white/40 hover:text-white/70"
+            className="rounded px-2 py-1 font-mono text-[10px] text-white/60 hover:text-white/80"
             onClick={() => setProofOpen(true)}
           >
             Verify
@@ -224,7 +230,7 @@ export function RugRocketApp() {
             </span>
             <span>POT {(snapshot?.pot ?? 0).toFixed(2)} SOL</span>
           </div>
-          <div className="relative h-[300px] w-full sm:h-[420px] md:h-[520px]">
+          <div className={`relative w-full ${showResult ? "h-[168px] sm:h-[200px] md:h-[240px]" : "h-[300px] sm:h-[420px] md:h-[520px]"}`}>
             <GameCanvas snapshot={visibleSnapshot} selfId={playerId} />
             {playerId && snapshot?.phase === "betting" && (
               <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center px-3">
@@ -258,14 +264,16 @@ export function RugRocketApp() {
             )}
           </div>
           {showResult && lastResult && (
-            <RoundResultCard
-              result={lastResult}
-              phase={snapshot?.phase ?? "betting"}
-              countdownMs={countdown}
-              canVerify={Boolean(snapshot?.proof || lastProof)}
-              onVerify={() => setProofOpen(true)}
-              onClose={() => setDismissedResultRound(lastResult.roundId)}
-            />
+            <div ref={resultCardRef}>
+              <RoundResultCard
+                result={lastResult}
+                phase={snapshot?.phase ?? "betting"}
+                countdownMs={countdown}
+                canVerify={Boolean(snapshot?.proof || lastProof)}
+                onVerify={() => setProofOpen(true)}
+                onClose={() => setDismissedResultRound(lastResult.roundId)}
+              />
+            </div>
           )}
           <HistoryStrip snapshot={snapshot} />
         </section>
@@ -491,7 +499,7 @@ function RoundResultCard({
           <button
             type="button"
             onClick={onVerify}
-            className="mt-3 font-mono text-[10px] tracking-[0.08em] text-white/35 hover:text-white/60"
+            className="mt-2 inline-flex min-h-11 items-center justify-center rounded-full border border-white/10 px-4 font-mono text-[11px] tracking-[0.08em] text-white/55 hover:text-white/80"
           >
             ✓ Provably Fair · Verify
           </button>
